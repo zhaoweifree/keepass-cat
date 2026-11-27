@@ -59,7 +59,24 @@ export default {
       this.secureCache
         .get('capture.queue')
         .then((queue) => {
-          this.items = Array.isArray(queue) ? queue : [];
+          let list = Array.isArray(queue) ? queue : [];
+          /*
+           * The queue must never show the same account twice: legacy items
+           * (or a race between two submits) can stack, so keep the newest item
+           * per URL+username. Confirmed items win over unconfirmed ones so a
+           * user's explicit choice is never the one dropped.
+           */
+          const byAccount = new Map();
+          list
+            .slice()
+            .sort((a, b) => (a && a.at ? a.at : 0) - (b && b.at ? b.at : 0))
+            .forEach((item) => {
+              if (!item || !item.id) return;
+              const key = (item.url || '') + '\u0000' + (item.username || '').trim();
+              const prev = byAccount.get(key);
+              if (!prev || (!!item.confirmed && !prev.confirmed)) byAccount.set(key, item);
+            });
+          this.items = Array.from(byAccount.values());
           this.autoSaveConfirmed();
         })
         .catch(() => {
@@ -126,44 +143,74 @@ export default {
     },
     async saveItem(item) {
       if (this.savingId) return;
-      // Locked vault: the save needs an unlock first; the item expands the
-      // master-password field instead of failing.
+      // The vault may not be loaded in *this* page yet (the popup can render
+      // from the entry cache without ever running a full unlock). While a
+      // cached master key exists the vault is unlocked: load it silently —
+      // an unlocked extension must never ask for the master password again.
       if (!this.dbLoaded()) {
-        this.unlockPromptId = item.id;
-        this.unlockPassword = '';
-        return;
+        const ok = await this.unlockSilently();
+        if (!ok) {
+          // Truly locked: the item expands the master-password field.
+          this.unlockPromptId = item.id;
+          this.unlockPassword = '';
+          return;
+        }
       }
       this.savingId = item.id;
       try {
-        // Same write path as the edit form: addEntry() creates the entry on the
-        // in-memory database (loading it from the remembered key when needed),
-        // uploadDatabase() writes it back, then the caches are refreshed so the
-        // list behind this prompt shows the new entry without a re-unlock.
         let title = '';
         try {
           title = new URL(item.url).hostname;
         } catch (e) {
           title = item.url;
         }
+        let buffer;
         /*
-         * The group the user chose in the page dialog: an existing group's
-         * UUID, or a slash path of groups to create (created level by level
-         * through the import path resolver, which already handles that). No
-         * choice at all falls back to the database's default group.
+         * Decide against the database itself (the mirror may be stale or
+         * absent): an entry with the same URL+username and the same password
+         * means nothing to write; the same account with a different password
+         * is an update, not a new entry - writing a fresh one here used to be
+         * the source of duplicate library entries.
          */
-        let groupRef = null;
-        if (item.groupUuid) {
-          groupRef = item.groupUuid;
-        } else if (item.groupPath) {
-          groupRef = item.groupPath;
+        let match = null;
+        try {
+          match = await this.keepassService.findMatchingEntry(
+            item.url,
+            item.username,
+            item.password
+          );
+        } catch (e) {}
+        if (match && match.passwordMatches) {
+          // identical combination already saved: drop the prompt only
+          this.removeById(item.id);
+          this.showToast('success', this.$t('Saved!'));
+          this.savingId = null;
+          return;
         }
-        const buffer = await this.keepassService.addEntry(groupRef, {
-          title: title,
-          userName: item.username || '',
-          url: item.url || '',
-          password: item.password || '',
-          notes: '',
-        });
+        if (match) {
+          buffer = await this.keepassService.saveEntry(
+            match.id,
+            { password: item.password },
+            [],
+            [],
+            undefined,
+            { pushHistory: true }
+          );
+        } else {
+          let groupRef = null;
+          if (item.groupUuid) {
+            groupRef = item.groupUuid;
+          } else if (item.groupPath) {
+            groupRef = item.groupPath;
+          }
+          buffer = await this.keepassService.addEntry(groupRef, {
+            title: title,
+            userName: item.username || '',
+            url: item.url || '',
+            password: item.password || '',
+            notes: '',
+          });
+        }
         await this.keepassService.uploadDatabase(buffer);
         try {
           const fresh = await this.keepassService.reparseLocal();
@@ -185,6 +232,21 @@ export default {
     },
     cancelItem(item) {
       this.removeById(item.id);
+    },
+    /*
+     * Silent unlock with the cached key — the same source the save window
+     * uses. Resolves true when the vault is now loaded in this page.
+     */
+    async unlockSilently() {
+      try {
+        const bufferPromise = this.keepassService.getChosenDatabaseFile();
+        const usage = await this.settings.getCurrentDatabaseUsage();
+        if (!usage || usage.passwordKey === undefined) return false;
+        const dec = await this.keepassService.getDecryptedData(bufferPromise, usage.passwordKey);
+        return !!dec;
+      } catch (e) {
+        return false;
+      }
     },
     /*
      * Locked-vault save: unlock right here (with the chosen keyfile, same as

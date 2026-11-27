@@ -18,6 +18,15 @@ export default {
       fillTotpEnabled: true,
       copyTotpOnAutofill: true,
       notificationsEnabled: ['expiration', 'clipboard'],
+      autoLockPeriod: 1,
+      autoLockOptions: [
+        { value: 1, label: 'Lock after 1 minute' },
+        { value: 5, label: 'Lock after 5 minutes' },
+        { value: 30, label: 'Lock after 30 minutes' },
+        { value: 60, label: 'Lock after 1 hour' },
+        { value: 480, label: 'Lock after 8 hours' },
+        { value: -1, label: 'Never lock' },
+      ],
     }
   },
   watch: {
@@ -51,6 +60,9 @@ export default {
   },
   methods: {
     isFirefox: isFirefox,
+    saveAutoLockPeriod() {
+      this.settings.getSetDefaultRememberPeriod(this.autoLockPeriod);
+    },
     saveAutofillShortcut() {
       chrome.storage.local.set({ autofillShortcut: this.autofillShortcut });
     },
@@ -73,6 +85,12 @@ export default {
       chrome.tabs.create({ url: 'chrome://extensions/shortcuts' });
     },
     init() {
+      this.settings.getSetDefaultRememberPeriod().then((val) => {
+        // Legacy values from the old remember slider map onto the current set.
+        if (val === 0 || val === undefined) val = 1;
+        if (val === -2) val = -1;
+        this.autoLockPeriod = val;
+      });
       this.settings.getSetClipboardExpireInterval().then(val => {
         this.expireTime = val
       })
@@ -111,8 +129,28 @@ export default {
 }
 </script>
 
-<template>
-  <div class="advanced-settings">
+  <template>
+    <div class="advanced-settings">
+    <div class="box-bar roomy">
+        <h4>{{ $t('Auto lock') }}</h4>
+        <p>
+          {{ $t('How long the unlocked database stays available without asking for the master password again. After the timeout, the vault locks and the master password is required.') }}
+        </p>
+      </div>
+      <div class="box-bar roomy lighter">
+        <div class="expire-row">
+          <span class="expire-label">{{ $t('Lock the database after') }}</span>
+          <select v-model="autoLockPeriod" @change="saveAutoLockPeriod" style="display: inline-block;">
+            <option v-for="opt in autoLockOptions" :key="opt.value" :value="opt.value">
+              {{ $t(opt.label) }}
+            </option>
+          </select>
+        </div>
+        <p class="totp-note">
+          {{ $t('Applies from the next unlock on. "Never lock" keeps the master key cached on this device until the browser profile is cleared.') }}
+        </p>
+      </div>
+
     <div class="box-bar roomy">
       <h4>{{ $t('Clipboard Expiration Time') }}</h4>
       <p>

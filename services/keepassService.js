@@ -394,6 +394,15 @@ function KeepassService(keepassHeader, settings, passwordFileStoreRegistry, keep
     return null;
   }
 
+  /* Collects every group outside the recycle bin into `out`. */
+  function walkLiveGroups(group, out) {
+    if (!group || isInRecycleBin(group)) return;
+    out.push(group);
+    (group.groups || []).forEach(function (sub) {
+      walkLiveGroups(sub, out);
+    });
+  }
+
   /**
    * return Promise(arrayBufer)
    */
@@ -1401,6 +1410,125 @@ function KeepassService(keepassHeader, settings, passwordFileStoreRegistry, keep
       bin.entries.splice(0, bin.entries.length);
       bin.groups.splice(0, bin.groups.length);
       return _db.save();
+    });
+  };
+
+  /*
+   * Batch operations for the bin view. Both take [{kind: 'entry'|'group', id}]
+   * and act on every item in one database save, so restoring ten entries does
+   * not write the vault ten times.
+   */
+  my.restoreRecycleBinItems = function (items) {
+    return my.ensureDbLoaded().then(function () {
+      var bin = recycleBinGroup();
+      if (!bin) throw new Error(i18n.t('Recycle bin not found'));
+      var acted = 0;
+      (items || []).forEach(function (ref) {
+        if (!ref) return;
+        var item =
+          ref.kind === 'group'
+            ? findGroupByUuidIn(bin.groups, ref.id)
+            : findEntryInGroupTree(bin, ref.id);
+        if (!item) return;
+
+        function outsideBin(group) {
+          return group && !isInRecycleBin(group) ? group : null;
+        }
+        function originOf(object) {
+          return object && object.previousParentGroup
+            ? findGroupByUuid(String(object.previousParentGroup))
+            : null;
+        }
+
+        var target = outsideBin(originOf(item));
+        if (!target) {
+          for (
+            var ancestor = item.parentGroup;
+            ancestor && ancestor !== bin;
+            ancestor = ancestor.parentGroup
+          ) {
+            target = outsideBin(originOf(ancestor));
+            if (target) break;
+          }
+        }
+        if (!target) target = _db.getDefaultGroup();
+        _db.move(item, target);
+        acted++;
+      });
+      if (!acted) return null;
+      return _db.save();
+    });
+  };
+
+  /* Permanently removes the given bin items (no second recycle-bin hop). */
+  my.deleteRecycleBinItems = function (items) {
+    return my.ensureDbLoaded().then(function () {
+      var bin = recycleBinGroup();
+      if (!bin) throw new Error(i18n.t('Recycle bin not found'));
+      var acted = 0;
+      (items || []).forEach(function (ref) {
+        if (!ref) return;
+        var item =
+          ref.kind === 'group'
+            ? findGroupByUuidIn(bin.groups, ref.id)
+            : findEntryInGroupTree(bin, ref.id);
+        if (!item) return;
+        removePermanently(item);
+        acted++;
+      });
+      if (!acted) return null;
+      return _db.save();
+    });
+  };
+
+  /*
+   * Collapses duplicate combinations in the live database: several entries
+   * with exactly the same URL, username AND password (every part non-empty,
+   * compared with the same normalisation as the save flow) keep only the most
+   * recently modified one; the rest move into the recycle bin. Duplicates
+   * inside the bin are untouched.
+   */
+  my.dedupeEntries = function () {
+    return my.ensureDbLoaded().then(function () {
+      return settings.getSetRecycleBinEnabled().then(function (enabled) {
+        applyRecycleBinFlag(enabled);
+        var groups = [];
+        _db.groups.forEach(function (g) {
+          walkLiveGroups(g, groups);
+        });
+        var byKey = {};
+        var duplicates = 0;
+        groups.forEach(function (group) {
+          group.entries.slice().forEach(function (entry) {
+            if (!entry.uuid || entry.uuid.empty || isInRecycleBin(entry)) return;
+            var url = normalizeLoginUrl(kdbxFieldText(entry, 'URL'));
+            var user = String(kdbxFieldText(entry, 'UserName')).trim();
+            var password = kdbxFieldText(entry, 'Password');
+            if (!url || !user || !password) return;
+            var key = url + '\u0000' + user.toLowerCase() + '\u0000' + password;
+            var modAt = entry.times && entry.times.lastModTime
+              ? new Date(entry.times.lastModTime).getTime()
+              : 0;
+            var prev = byKey[key];
+            if (!prev) {
+              byKey[key] = { entry: entry, modAt: modAt };
+              return;
+            }
+            // Keep the newer one; the older twin goes to the bin.
+            if (modAt >= prev.modAt) {
+              _db.remove(prev.entry);
+              byKey[key] = { entry: entry, modAt: modAt };
+            } else {
+              _db.remove(entry);
+            }
+            duplicates++;
+          });
+        });
+        if (!duplicates) return { duplicates: 0, buffer: null };
+        return _db.save().then(function (buffer) {
+          return { duplicates: duplicates, buffer: buffer };
+        });
+      });
     });
   };
 

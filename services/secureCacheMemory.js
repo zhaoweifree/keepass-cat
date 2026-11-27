@@ -6,24 +6,56 @@
 function SecureCacheMemory(protectedMemory) {
   var exports = {};
 
-  var awaiting = [];
+  /*
+   * Get requests are matched to responses by request id. A plain FIFO queue
+   * used to pair them up, but the popup fires concurrent gets from several
+   * components at mount time (the unlock flow reads the cached master key
+   * while the save-prompt list reads the capture queue), and one out-of-order
+   * response silently handed the other request's value to the wrong caller -
+   * which made a random array show up as a "cached password".
+   */
+  var awaiting = new Map(); // reqId -> resolve
+  var nextReqId = 1;
   var port = null;
 
-  function onMessage(serializedSavedState) {
+  function settleReplies(value) {
+    // Legacy (no reqId): resolve everything still waiting, oldest first.
+    awaiting.forEach(function (fn) {
+      fn(value);
+    });
+    awaiting.clear();
+  }
+
+  function onMessage(msg) {
+    var value = msg && msg.value !== undefined ? msg.value : msg;
+    var reqId = msg && msg.reqId;
     try {
-      // The background posts the decrypted value directly (structured-cloned
-      // through the port). Accept both shapes: the serialized string the save
-      // path produces, and the plain value the get path returns.
-      var savedState =
-        typeof serializedSavedState === 'string'
-          ? protectedMemory.hydrate(serializedSavedState)
-          : serializedSavedState;
-      var notifier = awaiting.shift();
-      if (notifier) notifier(savedState);
+      if (typeof value === 'string') {
+        // Serialized form (the save path sends this); hydrate it back.
+        value = protectedMemory.hydrate(value);
+      } else if (msg && '__miss__' in msg) {
+        // The port turns `postMessage(undefined)` into null; an explicit miss
+        // marker travels instead so a legitimate null value stays distinct.
+        value = undefined;
+      } else if (value === null && msg && msg.reqId !== undefined) {
+        value = undefined;
+      }
+      if (reqId !== undefined && awaiting.has(reqId)) {
+        var fn = awaiting.get(reqId);
+        awaiting.delete(reqId);
+        fn(value);
+        return;
+      }
+      settleReplies(value);
     } catch (e) {
       console.error('[secureCache] hydrate failed:', e);
-      var notifier = awaiting.shift();
-      if (notifier) notifier(undefined);
+      if (reqId !== undefined && awaiting.has(reqId)) {
+        var bad = awaiting.get(reqId);
+        awaiting.delete(reqId);
+        bad(undefined);
+        return;
+      }
+      settleReplies(undefined);
     }
   }
 
@@ -48,10 +80,10 @@ function SecureCacheMemory(protectedMemory) {
       console.warn('[secureCache] port disconnected, reconnecting');
       port = null;
       attached = false;
-      while (awaiting.length) {
-        var n = awaiting.shift();
-        if (n) n(undefined);
-      }
+      awaiting.forEach(function (fn) {
+        fn(undefined);
+      });
+      awaiting.clear();
       connect();
     });
   }
@@ -102,20 +134,24 @@ function SecureCacheMemory(protectedMemory) {
   };
 
   exports.get = function (key, storageType) {
-    var resolveFn;
+    var reqId = nextReqId++;
     var result = new Promise(function (resolve) {
-      resolveFn = resolve;
-      awaiting.push(resolve);
+      awaiting.set(reqId, resolve);
     });
     getPort().then(function (p) {
       if (!p) {
         // No port became available — resolve as a cache miss.
-        var idx = awaiting.indexOf(resolveFn);
-        if (idx >= 0) awaiting.splice(idx, 1);
-        resolveFn(undefined);
+        var fn = awaiting.get(reqId);
+        awaiting.delete(reqId);
+        if (fn) fn(undefined);
         return;
       }
-      p.postMessage({ action: 'get', key: key, storageType: storageType || 'session' });
+      p.postMessage({
+        action: 'get',
+        key: key,
+        storageType: storageType || 'session',
+        reqId: reqId,
+      });
     });
     return result;
   };

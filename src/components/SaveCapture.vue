@@ -53,8 +53,18 @@ export default {
   },
   watch: {
     // The window must hug its content: locked panel, form, and the compact
-    // "already saved" card all have very different heights.
+    // "already saved" card all have very different heights (and the group
+    // picker toggles a row on and off).
     state() {
+      this.fitWindow();
+    },
+    'form.url'() {
+      this.fitWindow();
+    },
+    groupChoice() {
+      this.fitWindow();
+    },
+    error() {
       this.fitWindow();
     },
   },
@@ -116,22 +126,27 @@ export default {
       }
     },
     /*
-     * Resizes the popup window to the rendered content height. The window is
-     * created with a fixed loading height; after first paint (and on every
-     * state change) the page measures itself and adjusts its own window.
+     * Resizes the popup window to the rendered content. Width and height both
+     * follow the content (the window is created with a small loading size);
+     * when the content exceeds what fits on screen, the window is capped at
+     * the available screen space and the page scrolls instead.
      */
     fitWindow() {
       this.$nextTick(() => {
         setTimeout(() => {
           try {
-            const height = Math.min(
-              Math.max(Math.ceil(document.documentElement.scrollHeight) + 24, 240),
-              800
-            );
+            const availW = window.screen.availWidth || 1200;
+            const availH = window.screen.availHeight || 800;
+            const maxWidth = Math.max(320, availW - 48);
+            const maxHeight = Math.max(240, availH - 96);
+            const contentW = Math.ceil(document.documentElement.scrollWidth);
+            const contentH = Math.ceil(document.documentElement.scrollHeight);
+            const width = Math.min(Math.max(contentW + 16, 380), maxWidth);
+            const height = Math.min(Math.max(contentH + 24, 240), maxHeight);
             if (typeof chrome !== 'undefined' && chrome.windows && chrome.windows.getCurrent) {
               chrome.windows.getCurrent((w) => {
                 if (w && typeof w.id === 'number') {
-                  chrome.windows.update(w.id, { height: height }, () => {
+                  chrome.windows.update(w.id, { width: width, height: height }, () => {
                     void chrome.runtime.lastError;
                   });
                 }
@@ -444,6 +459,12 @@ export default {
 .save-capture {
   box-sizing: border-box;
   padding: 14px;
+  // Content taller than the window (itself capped to the screen) scrolls;
+  // when everything fits there is never a scrollbar to see.
+  max-width: 100vw;
+  max-height: calc(100vh - 8px);
+  overflow-x: hidden;
+  overflow-y: auto;
 
   .sc-panel,
   .sc-center {

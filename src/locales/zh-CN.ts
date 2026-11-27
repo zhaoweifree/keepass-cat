@@ -525,6 +525,20 @@ const zhCN: Record<string, string> = {
   'The recycle bin is empty.': '回收站是空的。',
   'Item restored.': '已恢复。',
   'Recycle bin emptied.': '回收站已清空。',
+  'Restored {0} items.': '已恢复 {0} 项。',
+  'Deleted {0} items for good.': '已彻底删除 {0} 项。',
+  'Deleted 1 item for good.': '已彻底删除 1 项。',
+  'Delete for good': '彻底删除',
+  'Confirm': '确认',
+  'Remove duplicates': '去除重复',
+  'Really remove duplicates?': '确认移除重复条目？',
+  'Removed {0} duplicate entries.': '已移除 {0} 条重复条目。',
+  'No duplicate entries found.': '没有发现重复条目。',
+  // ===== Auto lock setting =====
+  'Auto lock': '自动锁定',
+  'Lock the database after': '多久后锁定数据库',
+  'How long the unlocked database stays available without asking for the master password again. After the timeout, the vault locks and the master password is required.': '解锁后的密码库在多久内可以免输主密码使用。超时后自动锁定，再次使用需输入主密码。',
+  'Applies from the next unlock on. "Never lock" keeps the master key cached on this device until the browser profile is cleared.': '自下次解锁时生效。「永不锁定」会把主密钥缓存在本设备，直到浏览器配置数据被清除。',
 };
 
 export default zhCN;

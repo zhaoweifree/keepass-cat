@@ -51,6 +51,12 @@ export default {
       binCount: 0,
       binBusy: false,
       emptyConfirm: false,
+      binChecked: {},
+      binDeleteConfirm: false,
+      binDeleteCount: 0,
+      confirmDeleteOne: '',
+      dedupeBusy: false,
+      dedupeConfirm: false,
     };
   },
   computed: {
@@ -89,6 +95,24 @@ export default {
     },
     allChecked() {
       return this.entryList.length > 0 && this.checkedCount === this.entryList.length;
+    },
+    binCheckedRefs() {
+      const refs = [];
+      this.binEntries.forEach((e) => {
+        if (this.binChecked[this.binItemKey('entry', e.id)]) refs.push({ kind: 'entry', id: e.id });
+      });
+      this.binGroups.forEach((g) => {
+        if (this.binChecked[this.binItemKey('group', g.uuid)])
+          refs.push({ kind: 'group', id: g.uuid });
+      });
+      return refs;
+    },
+    binCheckedCount() {
+      return this.binCheckedRefs.length;
+    },
+    allBinChecked() {
+      const total = this.binEntries.length + this.binGroups.length;
+      return total > 0 && this.binCheckedCount === total;
     },
   },
   mounted() {
@@ -211,8 +235,33 @@ export default {
       this.busy = false;
     },
     /* ------------------------------------------------------ recycle bin */
+    binItemKey(kind, id) {
+      return kind + ':' + id;
+    },
+    toggleBinCheck(item) {
+      const key = this.binItemKey('entry', item.id);
+      this.binChecked[key] = !this.binChecked[key];
+    },
+    toggleBinGroupCheck(group) {
+      const key = this.binItemKey('group', group.uuid);
+      this.binChecked[key] = !this.binChecked[key];
+    },
+    toggleAllBin() {
+      const target = !this.allBinChecked;
+      this.binEntries.forEach((e) => {
+        this.binChecked[this.binItemKey('entry', e.id)] = target;
+      });
+      this.binGroups.forEach((g) => {
+        this.binChecked[this.binItemKey('group', g.uuid)] = target;
+      });
+    },
+    clearBinChecked() {
+      this.binChecked = {};
+      this.binDeleteConfirm = false;
+    },
     async openBin() {
-      if (this.binBusy) return;
+      // Refresh the view in place: every bin operation ends here so the list
+      // always reflects the file right after the click.
       this.binBusy = true;
       try {
         const info = await this.keepassService.getRecycleBinInfo();
@@ -221,28 +270,90 @@ export default {
         this.binGroups = contents.groups || [];
         this.binEntries = contents.entries || [];
         this.binView = true;
+        this.clearBinChecked();
       } catch (e) {
         this.flash('error', this.$t('Error: ') + ((e && e.message) || String(e)));
+        this.binBusy = false;
+        return;
       }
       this.binBusy = false;
+    },
+    async refreshBin() {
+      return this.openBin();
     },
     backToList() {
       this.binView = false;
       this.emptyConfirm = false;
+      this.clearBinChecked();
     },
     async restoreBinItem(kind, id) {
       if (this.busy || this.binBusy) return;
+      await this.restoreBinItems([{ kind: kind, id: id }]);
+    },
+    /* One restore for any selection size: a single database write, then the
+     * list refreshes immediately with what is left in the bin. */
+    async restoreBinItems(refs) {
+      if (!refs || !refs.length || this.busy || this.binBusy) return;
       this.binBusy = true;
       try {
-        const buffer = await this.keepassService.restoreRecycleBinItem(kind, id);
+        const buffer = await this.keepassService.restoreRecycleBinItems(refs);
         if (buffer) await this.keepassService.uploadDatabase(buffer);
         await this.afterWrite();
-        this.flash('success', this.$t('Item restored.'));
-        await this.openBin();
+        this.flash('success', this.$t('Restored {0} items.', refs.length));
       } catch (e) {
         this.flash('error', this.$t('Error: ') + ((e && e.message) || String(e)));
       }
-      this.binBusy = false;
+      await this.refreshBin();
+    },
+    async runBinRestore() {
+      await this.restoreBinItems(this.binCheckedRefs);
+    },
+    /* One permanent delete for any selection size: a single database write, then the
+     * list refreshes immediately with what is left in the bin. */
+    async runBinDelete() {
+      if (!this.binCheckedCount || this.busy || this.binBusy) return;
+      if (!this.binDeleteConfirm) {
+        this.binDeleteConfirm = true;
+        this.binDeleteCount = this.binCheckedCount;
+        setTimeout(() => {
+          this.binDeleteConfirm = false;
+        }, 5000);
+        return;
+      }
+      this.binDeleteConfirm = false;
+      this.binBusy = true;
+      try {
+        const refs = this.binCheckedRefs;
+        const buffer = await this.keepassService.deleteRecycleBinItems(refs);
+        if (buffer) await this.keepassService.uploadDatabase(buffer);
+        await this.afterWrite();
+        this.flash('success', this.$t('Deleted {0} items for good.', refs.length));
+      } catch (e) {
+        this.flash('error', this.$t('Error: ') + ((e && e.message) || String(e)));
+      }
+      await this.refreshBin();
+    },
+    /* Single row's permanent delete: routes through the same one-write path
+     * with that item pre-selected. */
+    async runOneBinDelete(kind, id) {
+      if (this.busy || this.binBusy || !this.confirmDeleteOne) {
+        this.confirmDeleteOne = kind + ':' + id;
+        setTimeout(() => {
+          if (this.confirmDeleteOne === kind + ':' + id) this.confirmDeleteOne = '';
+        }, 5000);
+        return;
+      }
+      this.confirmDeleteOne = '';
+      this.binBusy = true;
+      try {
+        const buffer = await this.keepassService.deleteRecycleBinItems([{ kind: kind, id: id }]);
+        if (buffer) await this.keepassService.uploadDatabase(buffer);
+        await this.afterWrite();
+        this.flash('success', this.$t('Deleted 1 item for good.'));
+      } catch (e) {
+        this.flash('error', this.$t('Error: ') + ((e && e.message) || String(e)));
+      }
+      await this.refreshBin();
     },
     async emptyBin() {
       if (this.busy || this.binBusy) return;
@@ -260,11 +371,11 @@ export default {
         if (buffer) await this.keepassService.uploadDatabase(buffer);
         await this.afterWrite();
         this.flash('success', this.$t('Recycle bin emptied.'));
-        await this.openBin();
       } catch (e) {
         this.flash('error', this.$t('Error: ') + ((e && e.message) || String(e)));
       }
-      this.binBusy = false;
+      // Always refresh, even after an error: the list must match the file.
+      await this.refreshBin();
     },
     deletedAtText(entry) {
       if (!entry || !entry.deletedAt) return '';
@@ -273,6 +384,42 @@ export default {
       } catch (e) {
         return '';
       }
+    },
+    /*
+     * Collapses duplicate entries (same URL + username + password) in the
+     * live database: the newest copy of each combination survives, the rest
+     * move into the recycle bin. Two-step confirm, then the list reflects the
+     * merged state immediately.
+     */
+    async runDedupe() {
+      if (this.dedupeBusy) return;
+      if (!this.dedupeConfirm) {
+        this.dedupeConfirm = true;
+        setTimeout(() => {
+          this.dedupeConfirm = false;
+        }, 5000);
+        return;
+      }
+      this.dedupeConfirm = false;
+      this.dedupeBusy = true;
+      try {
+        const out = await this.keepassService.dedupeEntries();
+        if (out && out.buffer) {
+          await this.keepassService.uploadDatabase(out.buffer);
+          await this.afterWrite();
+          this.flash(
+            'success',
+            out.duplicates
+              ? this.$t('Removed {0} duplicate entries.', out.duplicates)
+              : this.$t('No duplicate entries found.')
+          );
+        } else {
+          this.flash('success', this.$t('No duplicate entries found.'));
+        }
+      } catch (e) {
+        this.flash('error', this.$t('Error: ') + ((e && e.message) || String(e)));
+      }
+      this.dedupeBusy = false;
     },
     async runExport() {
       if (this.busy) return;
@@ -414,6 +561,11 @@ export default {
           <i class="fa fa-download" aria-hidden="true" />
           {{ checkedCount ? $t('Export selection') : $t('Export all as CSV') }}
         </button>
+        <button type="button" class="manage-btn" :disabled="busy || dedupeBusy" @click="runDedupe">
+          <i class="fa fa-clone" aria-hidden="true" />
+          <template v-if="dedupeConfirm">{{ $t('Really remove duplicates?') }}</template>
+          <template v-else>{{ $t('Remove duplicates') }}</template>
+        </button>
       </div>
 
       <p v-if="message" class="manage-message" :class="'is-' + messageKind">{{ message }}</p>
@@ -446,11 +598,36 @@ export default {
         </table>
       </div>
 
-      <!-- Recycle-bin view: restore single items or empty the bin. -->
+      <!-- Recycle-bin view: select items for batch restore or permanent
+           delete; every action refreshes the list immediately. -->
       <template v-if="binView">
         <div class="box-bar roomy lighter manage-actions">
-          <span class="manage-checked-count">{{ $t('Recycle bin') }}</span>
+          <label class="manage-select-all">
+            <input
+              type="checkbox"
+              :checked="allBinChecked"
+              :disabled="binBusy || !binCount"
+              @change="toggleAllBin"
+            />
+            {{ $t('Select all') }}
+          </label>
+          <span class="manage-checked-count" v-if="binCheckedCount">{{ $t('{0} selected', binCheckedCount) }}</span>
           <span class="manage-actions-spacer" />
+          <button
+            type="button"
+            class="manage-btn"
+            :disabled="binBusy || !binCheckedCount"
+            @click="runBinRestore"
+          >{{ $t('Restore') }}</button>
+          <button
+            type="button"
+            class="manage-btn is-danger"
+            :disabled="binBusy || !binCheckedCount"
+            @click="runBinDelete"
+          >
+            <template v-if="binDeleteConfirm">{{ $t('Really delete {0}?', binDeleteCount) }}</template>
+            <template v-else>{{ $t('Delete for good') }}</template>
+          </button>
           <button
             type="button"
             class="manage-btn is-danger"
@@ -465,15 +642,24 @@ export default {
           <table class="manage-table">
             <thead>
               <tr>
+                <th class="manage-col-check"></th>
                 <th class="manage-col-group">{{ $t('Type') }}</th>
                 <th>{{ $t('Title') }}</th>
                 <th>{{ $t('Username') }}</th>
                 <th>{{ $t('Deleted') }}</th>
                 <th></th>
+                <th></th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="entry in binEntries" :key="'e-' + entry.id">
+              <tr v-for="entry in binEntries" :key="'e-' + entry.id" :class="{ 'is-checked': binChecked[binItemKey('entry', entry.id)] }">
+                <td class="manage-col-check">
+                  <input
+                    type="checkbox"
+                    :checked="!!binChecked[binItemKey('entry', entry.id)]"
+                    @change="toggleBinCheck(entry)"
+                  />
+                </td>
                 <td class="manage-col-group">{{ $t('Password') }}</td>
                 <td>{{ entry.title }}</td>
                 <td>{{ entry.userName }}</td>
@@ -486,8 +672,23 @@ export default {
                     @click="restoreBinItem('entry', entry.id)"
                   >{{ $t('Restore') }}</button>
                 </td>
+                <td>
+                  <button
+                    type="button"
+                    class="manage-btn is-danger"
+                    :disabled="binBusy"
+                    @click="runOneBinDelete('entry', entry.id)"
+                  >{{ confirmDeleteOne === 'entry:' + entry.id ? $t('Confirm') : $t('Delete') }}</button>
+                </td>
               </tr>
-              <tr v-for="group in binGroups" :key="'g-' + group.uuid">
+              <tr v-for="group in binGroups" :key="'g-' + group.uuid" :class="{ 'is-checked': binChecked[binItemKey('group', group.uuid)] }">
+                <td class="manage-col-check">
+                  <input
+                    type="checkbox"
+                    :checked="!!binChecked[binItemKey('group', group.uuid)]"
+                    @change="toggleBinGroupCheck(group)"
+                  />
+                </td>
                 <td class="manage-col-group">{{ $t('Group') }}</td>
                 <td>{{ group.name }}</td>
                 <td>{{ $t('{0} entries', group.entryCount) }}</td>
@@ -500,9 +701,17 @@ export default {
                     @click="restoreBinItem('group', group.uuid)"
                   >{{ $t('Restore') }}</button>
                 </td>
+                <td>
+                  <button
+                    type="button"
+                    class="manage-btn is-danger"
+                    :disabled="binBusy"
+                    @click="runOneBinDelete('group', group.uuid)"
+                  >{{ confirmDeleteOne === 'group:' + group.uuid ? $t('Confirm') : $t('Delete') }}</button>
+                </td>
               </tr>
               <tr v-if="!binEntries.length && !binGroups.length">
-                <td colspan="5" class="manage-empty">{{ $t('The recycle bin is empty.') }}</td>
+                <td colspan="7" class="manage-empty">{{ $t('The recycle bin is empty.') }}</td>
               </tr>
             </tbody>
           </table>

@@ -217,11 +217,35 @@ export default defineComponent({
 
       console.log('[unlock-mount] starting, session get...');
       try {
+        /*
+         * The cached entry list may exist while the vault is LOCKED (the local
+         * copy feeds the in-page icon). Cached entries are only shown as the
+         * unlocked list when a cached master key exists; without one the user
+         * gets the real unlock screen (with the pending save prompts listed
+         * above it) instead of a read-only lookalike that cannot save or fill.
+         */
+        let usage = null;
+        try {
+          usage = await this.settings.getCurrentDatabaseUsage();
+        } catch (e) {}
+        const hasCachedKey = !!(usage && usage.passwordKey !== undefined);
+        console.log(
+          '[unlock-mount] cached key check:',
+          hasCachedKey,
+          'usage:',
+          usage ? JSON.stringify(Object.keys(usage)) : '(null)',
+          'passwordKey type:',
+          usage ? typeof usage.passwordKey : '(none)'
+        );
+
         perfLog('cache-read-start', 'session');
         let entries = await this.secureCache.get('secureCache.entries');
         perfLog('cache-read', 'session entries=' + ((entries && entries.length) || 0));
         console.log('[unlock-mount] session result:', entries ? entries.length + ' entries' : 'empty');
-        if (entries !== undefined && entries.length > 0) {
+        if (!hasCachedKey) {
+          console.log('[unlock-mount] no cached key: locked, showing the unlock form');
+          perfLog('first-paint', 'source=locked-form');
+        } else if (entries !== undefined && entries !== null && entries.length > 0) {
           console.log('[unlock-mount] session OK, showResults + silentRefresh');
           this.showResults(entries, true);
           perfLog('first-paint', 'source=session entries=' + entries.length);
@@ -234,7 +258,7 @@ export default defineComponent({
             let localRaw = await this.secureCache.get('secureCache.entries', 'local');
             perfLog('cache-read', 'local entries=' + ((localRaw && localRaw.length) || 0));
             console.log('[unlock-mount] local result:', localRaw ? localRaw.length + ' entries' : 'empty');
-            if (localRaw !== undefined && localRaw.length > 0) {
+            if (localRaw !== undefined && localRaw !== null && localRaw.length > 0) {
               console.log('[unlock-mount] local OK, showResults + silentRefresh');
               this.showResults(localRaw, true);
               perfLog('first-paint', 'source=local entries=' + localRaw.length);
@@ -249,14 +273,18 @@ export default defineComponent({
       } catch (err) {
         console.error('[unlock-mount] session get crashed:', err);
         this.secureCache.clear('secureCache.entries');
-        // Session failed — try local before full unlock
+        // Session failed — the (encrypted) local copy is still safe to show for
+        // as long as a cached key exists; otherwise stay on the unlock form.
         try {
-          let localRaw = await this.secureCache.get('secureCache.entries', 'local');
-          if (localRaw !== undefined && localRaw.length > 0) {
-            this.showResults(localRaw, true);
+          let usage = await this.settings.getCurrentDatabaseUsage().catch(() => null);
+          if (usage && usage.passwordKey !== undefined) {
+            let localRaw = await this.secureCache.get('secureCache.entries', 'local');
+            if (localRaw !== undefined && localRaw !== null && localRaw.length > 0) {
+              this.showResults(localRaw, true);
+            }
           }
         } catch (_) {}
-          if (!this.isUnlocked) this.autoUnlock();
+        if (!this.isUnlocked) this.autoUnlock();
       }
       console.log('[unlock-mount] done, busy:', this.busy);
       perfLog('mounted-done', 'unlocked=' + this.isUnlocked);
@@ -962,19 +990,8 @@ export default defineComponent({
     </button>
     <div v-if="syncToast" class="sync-toast">{{ syncToast }}</div>
 
-    <SavePrompts
-      v-if="!busy && isUnlocked"
-      :keepass-service="keepassService"
-      :secure-cache="secureCache"
-      :unlocked-state="unlockedState"
-    />
-
-    <SavePrompts
-      v-if="!busy && isUnlocked"
-      :keepass-service="keepassService"
-      :secure-cache="secureCache"
-      :unlocked-state="unlockedState"
-    />
+    <!-- (One single SavePrompts mount lives above; earlier edits had stacked
+         three copies, which rendered every pending login three times.) -->
 
     <!-- Entry List -->
     <EntryList
@@ -1103,40 +1120,10 @@ export default defineComponent({
           </transition>
         </div>
 
-        <div class="box-bar small plain remember-period-picker">
-          <span>
-            <label for="rememberPeriodLength">
-              <span>{{ $t('Auto lock:') }}</span><span class="remember-period">{{ $t(rememberPeriodText) }}</span>
-            </label>
-            <span
-              class="remember-scale"
-              :style="{
-                '--slider-progress': (Number(slider_int) / (slider_options.length - 1)) * 100,
-              }"
-            >
-              <input
-                id="rememberPeriodLength"
-                v-model="slider_int"
-                type="range"
-                min="0"
-                :max="slider_options.length - 1"
-                step="1"
-                @input="setRememberPeriod(undefined)"
-              />
-              <span class="scale-tail" aria-hidden="true"></span>
-              <span class="scale-stops" aria-hidden="true">
-                <span
-                  v-for="(option, index) in slider_options"
-                  :key="option.time"
-                  class="scale-stop"
-                  :class="{ 'is-current': index === Number(slider_int) }"
-                  :data-label="$t(option.short)"
-                  :style="{ '--stop': (index / (slider_options.length - 1)) * 100 }"
-                ></span>
-              </span>
-            </span>
-          </span>
-        </div>
+        <!-- The auto-lock interval moved to Advanced Settings. The unlock form
+             deliberately shows nothing about it: this screen is about getting
+             in, and the stored setting already decides how long the key stays
+             cached. -->
 
         <div class="stack-item">
           <button class="action-button selectable" @click="clickUnlock">{{ $t('Unlock Database') }}</button>

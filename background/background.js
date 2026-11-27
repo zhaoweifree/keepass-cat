@@ -80,8 +80,21 @@ function Background(protectedMemory, localMemory, settings) {
           break;
         case 'get':
           (msg.storageType === 'local' ? localMemory : protectedMemory).getData(msg.key).then(function (value) {
+            // Replies carry the request id so concurrent gets can never be
+            // handed each other's value; an explicit marker travels for `miss`
+            // because postMessage(undefined) arrives as null.
+            if (msg.reqId !== undefined) {
+              port.postMessage(
+                value === undefined ? { reqId: msg.reqId, __miss__: true } : { reqId: msg.reqId, value: value }
+              );
+              return;
+            }
             port.postMessage(value);
           }).catch(function () {
+            if (msg.reqId !== undefined) {
+              port.postMessage({ reqId: msg.reqId, __miss__: true });
+              return;
+            }
             port.postMessage(undefined);
           });
           break;
@@ -735,14 +748,28 @@ function Background(protectedMemory, localMemory, settings) {
           }
         }
         return captureQueueFresh().then(function (queue) {
-          // One pending item per URL+username: a retry refreshes the waiting
-          // entry instead of stacking.
-          var kept = queue.filter(function (item) {
-            return !(
-              normalizeCaptureUrl(item.url) === targetUrl &&
-              String(item.username || '').trim() === targetUser
-            );
-          });
+          /*
+           * The queue holds one item per URL+username. Older writes already
+           * replaced same-account items, but entries written by earlier
+           * versions (or lost refreshes) could still stack up — so the whole
+           * queue is de-duplicated here, not just the target account: keep the
+           * newest item of every URL+username group.
+           */
+          var kept = [];
+          var seenAccounts = {};
+          queue
+            .slice()
+            .sort(function (a, b) {
+              return (a && a.at ? a.at : 0) - (b && b.at ? b.at : 0);
+            })
+            .forEach(function (item) {
+              if (!item || !item.at) return;
+              var key =
+                normalizeCaptureUrl(item.url) + '\u0000' + String(item.username || '').trim();
+              if (seenAccounts[key]) return;
+              seenAccounts[key] = true;
+              kept.push(item);
+            });
           var item = {
             id: 'cap-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8),
             url: cand.url,
@@ -752,6 +779,12 @@ function Background(protectedMemory, localMemory, settings) {
             mode: sameAccount ? 'update' : 'save',
             entryId: (sameAccount && sameAccount.id) || '',
           };
+          var itemKey = targetUrl + '\u0000' + targetUser;
+          kept = kept.filter(function (pending) {
+            return (
+              normalizeCaptureUrl(pending.url) + '\u0000' + String(pending.username || '').trim()
+            ) !== itemKey;
+          });
           kept.push(item);
           return protectedMemory.setData(CAPTURE_QUEUE_KEY, kept).then(function () {
             updateBadgeForTab();
