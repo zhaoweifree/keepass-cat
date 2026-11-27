@@ -25,15 +25,20 @@ import { startExtBridge } from './extBridge.js';
 
 /*
  * Save-login capture (the content script's capture.js produces the candidate).
- * The candidate holds a plaintext password, so it lives encrypted in session
- * storage under a short TTL and is cleaned up in forgetStuff as well; the
- * "pending" copy is the one the user explicitly accepted and may survive
- * longer so an unlock can happen first.
+ *
+ * Two records, both encrypted in session storage and never on disk:
+ * - `captureCandidate`: the submitted pair of one tab, held only until the
+ *   background can tell whether the login succeeded (navigation probe or the
+ *   SPA form-disappearance report). A failed login never gets further.
+ * - `capture.queue`: logins the user has not yet handled. Every confirmed
+ *   login is *appended* (several websites stack up); the same URL+username
+ *   only refreshes its own entry. The queue length is the badge count on the
+ *   extension icon, and the popup lists each item with Save / Cancel.
  */
 var CAPTURE_CANDIDATE_KEY = 'captureCandidate';
-var CAPTURE_PENDING_KEY = 'capture.pending';
+var CAPTURE_QUEUE_KEY = 'capture.queue';
 var CAPTURE_CANDIDATE_TTL = 5 * 60 * 1000;
-var CAPTURE_PENDING_TTL = 30 * 60 * 1000;
+var CAPTURE_QUEUE_TTL = 30 * 60 * 1000;
 // Must match RESUME_TTL_MS in src/lib/resumeState.js: the edit draft and the
 // resumed route expire together.
 var RESUME_DRAFT_TTL = 30 * 60 * 1000;
@@ -263,8 +268,10 @@ function Background(protectedMemory, localMemory, settings) {
     /*
      * Login capture: the content script noticed a submitted username/password
      * pair. The values are gated here on the setting and stored encrypted in
-     * session storage; success detection and the prompt happen later (see
-     * offerCaptureSave). Never anything on disk, never outside this process.
+     * session storage, then the standalone save window opens right away. The
+     * old flow waited for a "successful login" detection (navigation without a
+     * form / SPA form gone), which made the prompt feel slow and missed logins
+     * whose form stayed in the DOM.
      */
     if (message.m == 'captureSubmit') {
       settings
@@ -279,13 +286,17 @@ function Background(protectedMemory, localMemory, settings) {
           // the origin the entry should match later.
           var url = ((sender.url || tab.url || '').split(/[?#]/))[0];
           if (!/^https?:/i.test(url)) return;
+          var candidate = {
+            tabId: tab.id,
+            username: typeof message.u === 'string' ? message.u.slice(0, 512) : '',
+            password: password.slice(0, 1024),
+            url: url,
+            at: Date.now(),
+          };
           protectedMemory
-            .setData(CAPTURE_CANDIDATE_KEY, {
-              tabId: tab.id,
-              username: typeof message.u === 'string' ? message.u.slice(0, 512) : '',
-              password: password.slice(0, 1024),
-              url: url,
-              at: Date.now(),
+            .setData(CAPTURE_CANDIDATE_KEY, candidate)
+            .then(function () {
+              return promptCaptureNow(tab.id, candidate);
             })
             .catch(function () {});
         })
@@ -294,44 +305,142 @@ function Background(protectedMemory, localMemory, settings) {
       return;
     }
 
-    // SPA logins never navigate; the content script's own timer says the login
-    // form disappeared and therefore the sign-in went through.
-    if (message.m == 'captureSuccess') {
-      var successTab = sender && sender.tab;
-      if (successTab && typeof successTab.id === 'number') offerCaptureSave(successTab.id);
+    // The user clicked Confirm on the in-page dialog. The edited values replace
+    // the captured ones and the item is marked confirmed; opening the popup
+    // then writes it into the database right away (the kdbx write path lives
+    // in the popup). When the popup cannot be opened (gesture rules), the item
+    // stays confirmed in the queue: the next popup open saves it automatically,
+    // with the orange badge pointing at it.
+    if (message.m == 'captureConfirm') {
+      var confirmId = message && message.id;
+      captureQueueFresh()
+        .then(function (queue) {
+          var next = queue.map(function (item) {
+            if (item.id !== confirmId) return item;
+            // The group the user chose in the dialog: an existing group's UUID,
+            // or a slash path of groups to create (empty = the default group).
+            var groupUuid = typeof message.groupUuid === 'string' ? message.groupUuid : '';
+            var groupPath = typeof message.groupPath === 'string' ? message.groupPath : '';
+            return {
+              id: item.id,
+              url: typeof message.url === 'string' ? message.url.slice(0, 2048) : item.url,
+              username:
+                typeof message.username === 'string' ? message.username.slice(0, 512) : item.username,
+              password:
+                typeof message.password === 'string' ? message.password.slice(0, 1024) : item.password,
+              groupUuid: groupUuid,
+              groupPath: groupPath,
+              confirmed: true,
+              at: Date.now(),
+            };
+          });
+          return protectedMemory.setData(CAPTURE_QUEUE_KEY, next);
+        })
+        .then(openCapturePopup)
+        .catch(function () {});
+      sendResponse({ ok: true });
       return;
     }
 
-    // The user clicked Save on the in-page bar: promote the candidate to the
-    // pending capture the popup reads, then open the popup. If the popup cannot
-    // be opened (gesture rules), the pending capture still waits for the next
-    // popup open and a notification explains where to find it.
-    if (message.m == 'captureOpen') {
-      protectedMemory
-        .getData(CAPTURE_CANDIDATE_KEY)
-        .then(function (cand) {
-          if (!cand || !sender || !sender.tab || cand.tabId !== sender.tab.id) return;
-          return protectedMemory
-            .setData(CAPTURE_PENDING_KEY, {
-              username: cand.username,
-              password: cand.password,
-              url: cand.url,
-              at: Date.now(),
-            })
-            .then(function () {
-              return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY);
-            })
-            .then(openCapturePopup);
+    // Cancel on the in-page dialog: the item is dropped for good.
+    if (message.m == 'captureCancel') {
+      var cancelId = message && message.id;
+      captureQueueFresh()
+        .then(function (queue) {
+          var next = queue.filter(function (item) {
+            return item.id !== cancelId;
+          });
+          return protectedMemory.setData(CAPTURE_QUEUE_KEY, next).then(function () {
+            updateBadgeForTab();
+          });
         })
         .catch(function () {});
       sendResponse({ ok: true });
       return;
     }
 
-    if (message.m == 'captureIgnore') {
-      protectedMemory.clearData(CAPTURE_CANDIDATE_KEY).catch(function () {});
+    // The popup/save window handles an item (saves or cancels it): one writer
+    // for the queue keeps the stored list and the badge count from drifting
+    // apart.
+    if (message.m == 'captureRemove') {
+      var removeId = message && message.id;
+      captureQueueFresh()
+        .then(function (queue) {
+          var next = queue.filter(function (item) {
+            return item.id !== removeId;
+          });
+          return protectedMemory.setData(CAPTURE_QUEUE_KEY, next).then(function () {
+            updateBadgeForTab();
+          });
+        })
+        .catch(function () {});
       sendResponse({ ok: true });
       return;
+    }
+
+    /*
+     * The standalone save window asks for its queue item directly. The window
+     * is a fresh extension page whose cache port may not be ready at first
+     * paint, and this path has no such dependency.
+     */
+    if (message.m == 'captureGetItem') {
+      var wantId = message && message.id;
+      protectedMemory
+        .getData(CAPTURE_QUEUE_KEY)
+        .then(function (queue) {
+          var list = Array.isArray(queue) ? queue : [];
+          var hit = list.filter(function (item) {
+            return item && item.id === wantId;
+          })[0] || null;
+          sendResponse({ item: hit });
+        })
+        .catch(function () {
+          sendResponse({ item: null });
+        });
+      return true; // async response
+    }
+
+    /*
+     * The popup asks for a fill the inline icon deferred while the vault was
+     * locked (username only). After the unlock the popup consumes this: the
+     * entry's password is decrypted now and filled into the original tab.
+     */
+    if (message.m == 'consumePendingFill') {
+      protectedMemory
+        .getData('pendingFill')
+        .then(function (pending) {
+          return protectedMemory.clearData('pendingFill').then(function () {
+            if (!pending || !pending.entryId || Date.now() - pending.at > 90000) {
+              sendResponse({ pending: null });
+              return;
+            }
+            return unlockedEntries().then(function (entries) {
+              var entry = null;
+              for (var i = 0; entries && i < entries.length; i++) {
+                if (entries[i].id === pending.entryId) {
+                  entry = entries[i];
+                  break;
+                }
+              }
+              if (!entry) {
+                sendResponse({ pending: null });
+                return;
+              }
+              sendResponse({
+                pending: {
+                  tabId: pending.tabId,
+                  url: pending.url,
+                  username: decryptProtectedField(entry, 'userName'),
+                  password: decryptProtectedField(entry, 'password'),
+                },
+              });
+            });
+          });
+        })
+        .catch(function () {
+          sendResponse({ pending: null });
+        });
+      return true; // async response
     }
 
     if (message.m == 'requestPermission') {
@@ -386,8 +495,30 @@ function Background(protectedMemory, localMemory, settings) {
   }
 
   // Body of the two inline messages, once the tab and the switch have been checked.
-  function respondToInline(message, tab, pageUrls, sendResponse) {
+  /*
+   * While the vault is locked the session entry mirror is gone, but the local
+   * mirror still holds the entries (with their still-protected fields), so the
+   * in-page icon can keep offering accounts. Passwords stay locked: filling
+   * one needs an unlock first.
+   */
+  function entriesSnapshotForInline() {
     return unlockedEntries().then(function (entries) {
+      if (entries) return { entries: entries, locked: false };
+      return localMemory
+        .getData('secureCache.entries')
+        .then(function (raw) {
+          var entries = raw ? localMemory.deserialize(raw) : null;
+          return { entries: Array.isArray(entries) && entries.length ? entries : null, locked: true };
+        })
+        .catch(function () {
+          return { entries: null, locked: true };
+        });
+    });
+  }
+
+  function respondToInline(message, tab, pageUrls, sendResponse) {
+    return entriesSnapshotForInline().then(function (snapshot) {
+      var entries = snapshot.entries;
       if (message.m == 'inlineMatches') {
         var matched = entries ? entriesForPage(entries, pageUrls) : [];
         return settings.getSetAutoFillOnLoad().then(function (autoFill) {
@@ -411,7 +542,9 @@ function Background(protectedMemory, localMemory, settings) {
               autofill: i18n.t('Autofill from Keepass Cat'),
               expired: i18n.t('Expired'),
             },
-            autoFill: !!autoFill,
+            // A locked vault never auto-fills: the password stays locked.
+            autoFill: !!autoFill && !snapshot.locked,
+            locked: snapshot.locked,
           });
         });
       }
@@ -423,8 +556,33 @@ function Background(protectedMemory, localMemory, settings) {
           break;
         }
       }
-      var password = entry ? decryptProtectedField(entry, 'password') : '';
-      var userName = entry ? decryptProtectedField(entry, 'userName') : '';
+      if (!entry) {
+        sendResponse({ ok: false });
+        return;
+      }
+      var userName = decryptProtectedField(entry, 'userName');
+
+      if (snapshot.locked) {
+        // Locked: only the username fills. Filling the password needs an
+        // unlock, so the popup opens on the unlock screen and finishes the
+        // fill there once the user typed the master password.
+        protectedMemory
+          .setData('pendingFill', {
+            tabId: tab.id,
+            entryId: entry.id,
+            url: pageUrls[0] || '',
+            at: Date.now(),
+          })
+          .catch(function () {});
+        try {
+          openPopup();
+        } catch (e) {}
+        return performAutofill(tab.id, userName, '', true).then(function () {
+          sendResponse({ ok: true, lockedOnly: true });
+        });
+      }
+
+      var password = decryptProtectedField(entry, 'password');
       // An entry may legitimately hold only one of the two. Choosing an entry means
       // "make the form match this entry", so a missing half is filled as an empty
       // string - which clears whatever the previous entry left in that field - and
@@ -521,103 +679,147 @@ function Background(protectedMemory, localMemory, settings) {
   }
 
   /*
-   * Show the save bar in the top frame. Each candidate is offered once: the
-   * flag keeps a later navigation from re-prompting for the same login after
-   * the user dismissed (or simply missed) the bar.
+   * The stored queue without expired items; when something did expire it is
+   * written back and the badge is refreshed, so a silently dropped item never
+   * leaves a stale count on the icon.
    */
-  function offerCaptureSave(tabId) {
-    protectedMemory
-      .getData(CAPTURE_CANDIDATE_KEY)
-      .then(function (cand) {
-        if (!cand || cand.tabId !== tabId || cand.offered) return;
-        if (Date.now() - cand.at > CAPTURE_CANDIDATE_TTL) {
-          return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY);
-        }
-        cand.offered = true;
-        return protectedMemory
-          .setData(CAPTURE_CANDIDATE_KEY, cand)
-          .then(function () {
-            return settings.getSetSavePromptEnabled();
-          })
-          .then(function (enabled) {
-            if (!enabled) return;
-            try {
-              chrome.tabs.sendMessage(
-                tabId,
-                {
-                  m: 'showSaveBar',
-                  labels: {
-                    app: i18n.t('Keepass Cat'),
-                    prompt: i18n.t('Save this login to Keepass Cat?'),
-                    save: i18n.t('Save'),
-                    ignore: i18n.t('Ignore'),
-                  },
-                },
-                { frameId: 0 },
-                function () {
-                  void chrome.runtime.lastError; // pages without the content script
-                }
-              );
-            } catch (e) {}
+  function captureQueueFresh() {
+    return protectedMemory
+      .getData(CAPTURE_QUEUE_KEY)
+      .then(function (queue) {
+        var list = Array.isArray(queue) ? queue : [];
+        var fresh = list.filter(function (item) {
+          return item && typeof item.at === 'number' && Date.now() - item.at < CAPTURE_QUEUE_TTL;
+        });
+        if (fresh.length !== list.length) {
+          return protectedMemory.setData(CAPTURE_QUEUE_KEY, fresh).then(function () {
+            updateBadgeForTab();
+            return fresh;
           });
+        }
+        return fresh;
       })
-      .catch(function () {});
+      .catch(function () {
+        return [];
+      });
   }
 
   /*
-   * The page just finished loading and this tab has a capture candidate. Give
-   * the fresh content script a moment, then decide whether the login worked:
-   * a login form still standing anywhere on the page (top document or a frame)
-   * means the sign-in almost certainly failed, so stay silent and let the
-   * candidate expire instead of nagging on every failed attempt.
+   * Decides what to do with a just-submitted login and (unless it is already
+   * saved verbatim) opens the standalone save window right away.
+   *
+   * The decision uses the decrypted entry mirror the service keeps for page
+   * matching. With no mirror (nothing unlocked since the browser started) the
+   * window itself makes the same decision after unlocking.
    */
-  function checkCaptureAfterNavigation(tabId) {
-    protectedMemory
-      .getData(CAPTURE_CANDIDATE_KEY)
-      .then(function (cand) {
-        if (!cand || cand.tabId !== tabId) return;
-        if (Date.now() - cand.at > CAPTURE_CANDIDATE_TTL) {
-          return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY);
-        }
-        setTimeout(function () {
-          captureSuccessProbe(tabId);
-        }, 1500);
-      })
-      .catch(function () {});
-  }
-
-  function captureSuccessProbe(tabId) {
-    Promise.all([topFrameHasLoginFields(tabId), credentialFrameUrls(tabId)])
-      .then(function (results) {
-        if (results[0] || (results[1] && results[1].length)) return;
-        offerCaptureSave(tabId);
-      })
-      .catch(function () {});
-  }
-
-  // credentialFrameUrls only asks non-top frames; the top document needs its
-  // own question, answered by the same field detection the fill paths use.
-  function topFrameHasLoginFields(tabId) {
-    return new Promise(function (resolve) {
-      try {
-        chrome.tabs.sendMessage(
-          tabId,
-          { m: 'hasCredentialFields' },
-          { frameId: 0 },
-          function (response) {
-            if (chrome.runtime.lastError) {
-              resolve(false);
-              return;
+  function promptCaptureNow(tabId, cand) {
+    return captureEntriesSnapshot()
+      .then(function (entries) {
+        var targetUrl = normalizeCaptureUrl(cand.url);
+        var targetUser = String(cand.username || '').trim();
+        var sameAccount = null;
+        if (entries) {
+          for (var i = 0; i < entries.length; i++) {
+            var e = entries[i];
+            if (normalizeCaptureUrl(e.url) !== targetUrl) continue;
+            if (String(e.userName || '').trim() !== targetUser) continue;
+            if (decryptProtectedField(e, 'password') === cand.password) {
+              // Identical URL + username + password: nothing to save and no
+              // reason to interrupt the user (the transient candidate is
+              // dropped too).
+              return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY).then(function () {
+                return 'duplicate';
+              });
             }
-            resolve(!!(response && response.has));
+            if (!sameAccount) sameAccount = e;
           }
-        );
-      } catch (e) {
-        resolve(false);
-      }
-    });
+        }
+        return captureQueueFresh().then(function (queue) {
+          // One pending item per URL+username: a retry refreshes the waiting
+          // entry instead of stacking.
+          var kept = queue.filter(function (item) {
+            return !(
+              normalizeCaptureUrl(item.url) === targetUrl &&
+              String(item.username || '').trim() === targetUser
+            );
+          });
+          var item = {
+            id: 'cap-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8),
+            url: cand.url,
+            username: cand.username,
+            password: cand.password,
+            at: Date.now(),
+            mode: sameAccount ? 'update' : 'save',
+            entryId: (sameAccount && sameAccount.id) || '',
+          };
+          kept.push(item);
+          return protectedMemory.setData(CAPTURE_QUEUE_KEY, kept).then(function () {
+            updateBadgeForTab();
+            return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY).then(function () {
+              openCaptureWindow(item.id);
+              return 'prompted';
+            });
+          });
+        });
+      })
+      .catch(function () {});
   }
 
+  /* The decrypted entry mirror used for page matching, or null when the
+   * service has not mirrored any entries yet (e.g. still locked). */
+  function captureEntriesSnapshot() {
+    return protectedMemory
+      .getData('secureCache.entries')
+      .then(function (entries) {
+        if (typeof entries === 'string') entries = protectedMemory.deserialize(entries);
+        return Array.isArray(entries) ? entries : null;
+      })
+      .catch(function () {
+        return null;
+      });
+  }
+
+  /* Same URL normalisation as keepassService.findMatchingEntry. */
+  function normalizeCaptureUrl(value) {
+    var raw = String(value == null ? '' : value).trim();
+    if (!raw) return '';
+    try {
+      var parsed = new URL(raw);
+      return (parsed.protocol + '//' + parsed.host + parsed.pathname.replace(/\/+$/, '')).toLowerCase();
+    } catch (e) {
+      return raw.toLowerCase().replace(/\/+$/, '');
+    }
+  }
+
+  /*
+   * The standalone save window: a real extension popup window (not an overlay
+   * injected into the page), so the page the user is on is never touched.
+   */
+  function openCaptureWindow(itemId) {
+    try {
+      chrome.windows.create(
+        {
+          url: chrome.runtime.getURL('dist/popup.html?captureSave=' + encodeURIComponent(itemId)),
+          type: 'popup',
+          width: 420,
+          // The window fits its content right after first paint (the page
+          // resizes itself), so this is only the loading-state placeholder.
+          height: 300,
+          focused: true,
+        },
+        function () {
+          void chrome.runtime.lastError;
+        }
+      );
+    } catch (e) {}
+  }
+  /*
+   * Best-effort popup open for a confirmed login. In Chrome the click on the
+   * page dialog's Confirm button may not count as a user gesture here, so the
+   * open can be refused; the confirmed item then waits in the queue (orange
+   * badge) and the next popup open writes it automatically. A short
+   * notification says where it went either way.
+   */
   function openCapturePopup() {
     var result = null;
     try {
@@ -626,20 +828,20 @@ function Background(protectedMemory, localMemory, settings) {
       result = null;
     }
     if (result && typeof result.catch === 'function') {
-      result.catch(function () {
-        notifyCapturePending();
-      });
+      result
+        .then(function () {})
+        .catch(function () {
+          notifyCapturePending();
+        });
       return;
     }
-    // No promise came back: either the API is missing (older Firefox) or it
-    // failed without one. The pending capture survives either way.
-    notifyCapturePending();
+    if (result === undefined) notifyCapturePending();
   }
 
   function notifyCapturePending() {
     // 'clipboard' is the closest enabled-by-default category: a short-lived,
     // actionable notice rather than a password-expiration event.
-    pushNotification(i18n.t('Login captured. Open Keepass Cat to save it.'), 'clipboard', 8);
+    pushNotification(i18n.t('Login confirmed. Open Keepass Cat to store it.'), 'clipboard', 8);
   }
 
   // Same cascade as the badge and the shortcut: the highest matching level wins,
@@ -728,7 +930,7 @@ function Background(protectedMemory, localMemory, settings) {
 
   chrome.alarms.create('forgetStuff', {
     delayInMinutes: 1,
-    periodInMinutes: 2,
+    periodInMinutes: 1,
   });
 
   // Trigger immediately on service worker wake-up
@@ -825,6 +1027,8 @@ function Background(protectedMemory, localMemory, settings) {
   // The badge answers one question at a glance: can this tab be filled, and with
   // how many entries. A locked vault is a red cross on the icon - it is the state
   // the user has to act on, so it must not look like "no matches" (an empty badge).
+  // Unhandled captured logins outrank everything: the orange count says "there
+  // are N passwords waiting to be saved", and stays on every tab until handled.
   var updateBadgeForTab = function() {
     chrome.tabs.query({active: true, currentWindow: true}, function(tabs) {
       if (!tabs || tabs.length === 0) return;
@@ -836,27 +1040,35 @@ function Background(protectedMemory, localMemory, settings) {
         }
         return;
       }
-      // The popup ranks against the tab plus its credential-bearing frames, so the
-      // badge has to use the same list or the two disagree (a login form inside an
-      // iframe used to show a match in the popup with a blank badge).
-      Promise.all([unlockedEntries(), pageUrlsForTab(tab)]).then(function(results) {
-        var entries = results[0];
-        var pageUrls = results[1] || [tab.url];
-        if (!entries) {
-          lockBadgeOnTab(tab.id);
+      captureQueueFresh().then(function (queue) {
+        if (queue.length > 0) {
+          applyNormalIcon(tab.id);
+          setBadgeText({ text: String(queue.length), tabId: tab.id });
+          setBadgeBackgroundColor({ color: '#f0a500', tabId: tab.id });
           return;
         }
-        var count = entriesForPage(entries, pageUrls).length;
-        if (count > 0) {
-          applyNormalIcon(tab.id);
-          setBadgeText({ text: String(count), tabId: tab.id });
-          // No text colour: Chrome picks the one with the better contrast against
-          // the blue, which is what it did before this badge work existed.
-          setBadgeBackgroundColor({ color: '#4688F1', tabId: tab.id });
-        } else {
-          applyNormalIcon(tab.id);
-          setBadgeText({ text: '', tabId: tab.id });
-        }
+        // The popup ranks against the tab plus its credential-bearing frames, so the
+        // badge has to use the same list or the two disagree (a login form inside an
+        // iframe used to show a match in the popup with a blank badge).
+        return Promise.all([unlockedEntries(), pageUrlsForTab(tab)]).then(function(results) {
+          var entries = results[0];
+          var pageUrls = results[1] || [tab.url];
+          if (!entries) {
+            lockBadgeOnTab(tab.id);
+            return;
+          }
+          var count = entriesForPage(entries, pageUrls).length;
+          if (count > 0) {
+            applyNormalIcon(tab.id);
+            setBadgeText({ text: String(count), tabId: tab.id });
+            // No text colour: Chrome picks the one with the better contrast against
+            // the blue, which is what it did before this badge work existed.
+            setBadgeBackgroundColor({ color: '#4688F1', tabId: tab.id });
+          } else {
+            applyNormalIcon(tab.id);
+            setBadgeText({ text: '', tabId: tab.id });
+          }
+        });
       }).catch(function() {});
     });
   };
@@ -880,7 +1092,6 @@ function Background(protectedMemory, localMemory, settings) {
   chrome.tabs.onUpdated.addListener(function(tabId, changeInfo) {
     if (changeInfo.status === 'complete') {
       updateBadgeForTab();
-      checkCaptureAfterNavigation(tabId);
     }
   });
 
@@ -920,8 +1131,7 @@ function Background(protectedMemory, localMemory, settings) {
     forgetInFlight = true;
     console.log('Alarm Handler -- Check if we should clear Cache --', new Date());
     // The capture candidate holds a plaintext password; expire it with the
-    // same sweep instead of waiting for its next read. The pending capture is
-    // user-accepted, so it lives longer but not forever.
+    // same sweep instead of waiting for its next read.
     protectedMemory
       .getData(CAPTURE_CANDIDATE_KEY)
       .then(function (cand) {
@@ -930,14 +1140,10 @@ function Background(protectedMemory, localMemory, settings) {
         }
       })
       .catch(function () {});
-    protectedMemory
-      .getData(CAPTURE_PENDING_KEY)
-      .then(function (pending) {
-        if (pending && Date.now() - pending.at > CAPTURE_PENDING_TTL) {
-          return protectedMemory.clearData(CAPTURE_PENDING_KEY);
-        }
-      })
-      .catch(function () {});
+    // The capture queue holds plaintext passwords waiting for the user's
+    // decision; expired items drop out here (and in captureQueueFresh, which
+    // also refreshes the badge count when it does the pruning).
+    captureQueueFresh().catch(function () {});
     // The popup's resumed-edit draft holds a typed password in encrypted
     // session storage; expire it with the same sweep (the popup also checks the
     // timestamp before ever restoring it).
@@ -950,8 +1156,11 @@ function Background(protectedMemory, localMemory, settings) {
       })
       .catch(function () {});
     chrome.storage.local.get('rememberPeriod', function(items) {
-      if (items.rememberPeriod === -2) {
-        console.log('[forgetStuff] Forever mode, restoring cache from local');
+      // -2 is the legacy "forever" value; -1 is the current "never lock". Both
+      // restore the cached entries (and the master key) from local storage so
+      // the vault stays unlocked across browser restarts.
+      if (items.rememberPeriod === -2 || items.rememberPeriod === -1) {
+        console.log('[forgetStuff] Never-lock mode, restoring cache from local');
         localMemory.getData('secureCache.entries').then(function(raw) {
           if (raw) {
             var entries = localMemory.deserialize(raw);
@@ -960,6 +1169,15 @@ function Background(protectedMemory, localMemory, settings) {
             }
           }
         }).catch(function() {});
+        // Also restore the master key so save windows can unlock silently.
+        settings.getCurrentMasterPasswordCacheKey().then(function(key) {
+          if (!key) return;
+          return localMemory.getData(key).then(function(raw) {
+            if (raw) {
+              protectedMemory.setData(key, localMemory.deserialize(raw));
+            }
+          }).catch(function () {});
+        }).catch(function () {});
       } else {
         // The vault is locked now: stamp the cross instead of leaving the last
         // match count (or a blank badge) behind on every tab.

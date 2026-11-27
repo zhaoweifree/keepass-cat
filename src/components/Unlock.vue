@@ -5,6 +5,7 @@ import * as resumeState from '@/lib/resumeState.js';
 
 import EntryList from '@/components/EntryList.vue';
 import BrowseEntries from '@/components/BrowseEntries.vue';
+import SavePrompts from '@/components/SavePrompts.vue';
 import Spinner from 'vue-simple-spinner';
 import Messenger from '@/components/Messenger.vue';
 import { defineComponent } from 'vue';
@@ -28,6 +29,7 @@ export default defineComponent({
   components: {
     EntryList,
     BrowseEntries,
+    SavePrompts,
     Spinner,
     Messenger,
   },
@@ -71,46 +73,41 @@ export default defineComponent({
       isMasterPasswordInputVisible: false,
       keyFiles: [], // list of all available
       selectedKeyFile: undefined, // chosen keyfile object
-      rememberPeriod: 0, // in minutes. default: do not remember
+      rememberPeriod: 1, // minutes the key stays cached; -1 = never lock
       rememberPeriodText: '',
       databaseFileName: '',
       keyFilePicker: false,
       showBrowse: false,
       slider_options: [
         {
-          time: 0,
-          text: 'Do not remember',
-          short: 'off',
+          time: 1,
+          text: 'Lock after 1 minute',
+          short: '1m',
         },
         {
-          time: 10,
-          text: '10 minutes',
-          short: '10m',
+          time: 5,
+          text: 'Lock after 5 minutes',
+          short: '5m',
+        },
+        {
+          time: 30,
+          text: 'Lock after 30 minutes',
+          short: '30m',
         },
         {
           time: 60,
-          text: '1 hour',
+          text: 'Lock after 1 hour',
           short: '1h',
         },
         {
           time: 480,
-          text: '8 hours',
+          text: 'Lock after 8 hours',
           short: '8h',
         },
         {
-          time: 1440,
-          text: '24 hours',
-          short: '24h',
-        },
-        {
           time: -1,
-          text: 'until the browser exits',
-          short: 'exit',
-        },
-        {
-          time: -2,
-          text: 'forever',
-          short: '∞',
+          text: 'Never lock',
+          short: 'never',
         },
       ],
       slider_int: 0,
@@ -139,6 +136,7 @@ export default defineComponent({
     },
     isUnlocked(value) {
       if (!value) this.focusMasterPassword();
+      else if (this.$refs.savePrompts) this.$refs.savePrompts.reload();
     },
     // The form exists during initialisation but is `visibility: hidden` until the
     // veil lifts, and a hidden element cannot take focus. This is the flip that
@@ -313,6 +311,10 @@ export default defineComponent({
        * if time_int is given, derive slider_int
        * else assume slider_int is alread set.
        */
+      // Legacy values from the old "remember" slider: "do not remember" (0)
+      // becomes the 1-minute default, "forever" (-2) becomes never lock (-1).
+      if (time_int === 0) time_int = 1;
+      if (time_int === -2) time_int = -1;
       let slider_option_index;
       if (time_int !== undefined) {
         slider_option_index = ((t) => {
@@ -339,6 +341,50 @@ export default defineComponent({
     },
     closeWindow(event) {
       window.close();
+    },
+    /*
+     * Recycle-bin housekeeping that runs once per unlock: entries older than
+     * 90 days leave the bin for good. Only a real purge writes the vault.
+     */
+    purgeExpiredRecycleBin() {
+      this.keepassService
+        .purgeExpiredRecycleBin(90)
+        .then((out) => {
+          if (out && out.buffer) return this.keepassService.uploadDatabase(out.buffer);
+        })
+        .catch(() => {});
+    },
+    /*
+     * The inline icon fills only the username while the vault is locked and
+     * opens this popup. Now that the vault is unlocked, finish that fill with
+     * the password.
+     */
+    consumePendingFill() {
+      try {
+        chrome.runtime.sendMessage({ m: 'consumePendingFill' }, (resp) => {
+          void chrome.runtime.lastError;
+          if (
+            resp &&
+            resp.pending &&
+            typeof resp.pending.tabId === 'number' &&
+            resp.pending.tabId >= 0
+          ) {
+            try {
+              chrome.tabs.sendMessage(
+                resp.pending.tabId,
+                {
+                  m: 'fillPassword',
+                  u: resp.pending.username,
+                  p: resp.pending.password,
+                  o: resp.pending.url,
+                  force: true,
+                },
+                () => void chrome.runtime.lastError
+              );
+            } catch (e) {}
+          }
+        });
+      } catch (e) {}
     },
     chooseKeyFile(index) {
       if (index !== undefined)
@@ -496,12 +542,13 @@ export default defineComponent({
       this.unlockedState.cacheSet('allEntries', allEntries);
       this.unlockedState.cacheSet('priorityEntries', priorityEntries);
 
-      //save longer term (in encrypted storage)
-      if (!fromCache && this.rememberPeriod !== 0) {
+      //save longer term (in encrypted storage): the session copy feeds every
+      // extension page while unlocked; the local copy lets the in-page icon
+      // still offer *accounts* while locked (passwords stay locked), and it
+      // backs the never-lock restore across restarts.
+      if (!fromCache) {
         this.secureCache.save('secureCache.entries', entries);
-        if (this.rememberPeriod === -2) {
-          this.secureCache.save('secureCache.entries', entries, 'local');
-        }
+        this.secureCache.save('secureCache.entries', entries, 'local');
       }
       this.busy = false;
       this.isUnlocked = true;
@@ -516,24 +563,15 @@ export default defineComponent({
       }
 
       // A login was captured on a webpage and the user asked to save it, or
-      // the popup had an edit form open when it was last closed. Either way
-      // the vault is unlocked now, so jump to the right screen.
+      // the popup had an edit form open when it was last closed. The vault is
+      // unlocked now, so jump to the right screen.
       this.routeAfterUnlock();
     },
-    // What to show right after a successful unlock. An explicit "save this
-    // login" request wins; otherwise the screen the user last had open is
-    // restored (session continuity), provided it still makes sense.
+    // What to show right after a successful unlock. The screen the user last
+    // had open is restored (session continuity), provided it still makes sense.
+    // Captured logins are NOT routed anywhere: the SavePrompts list sits on top
+    // of the entry list, so the user can handle them without losing their place.
     async routeAfterUnlock() {
-      let pending = null;
-      try {
-        pending = this.secureCache && this.secureCache.get ? await this.secureCache.get('capture.pending') : null;
-      } catch (e) {
-        pending = null;
-      }
-      if (pending && pending.url) {
-        this.$router.route('/entry-edit/new?from=capture');
-        return;
-      }
       let state = null;
       try {
         state = await resumeState.loadFresh();
@@ -844,27 +882,27 @@ export default defineComponent({
                 keyFileName: keyFileName,
                 rememberPeriod: this.rememberPeriod,
               };
-              if (this.rememberPeriod !== 0) {
-                let check_time = 60000 * this.rememberPeriod; // milliseconds / min
-                // Save the password in memory independently.
-                if (this.rememberPeriod === -2) {
-                  // Forever - use -1 to bypass forgetStuff check
-                  this.settings.cacheMasterPassword(passwordKey, {
-                    forgetTime: -1,
-                  });
-                } else {
-                  this.settings.cacheMasterPassword(passwordKey, {
-                    forgetTime: check_time > 0 ? Date.now() + check_time : check_time,
-                  });
-                }
+              // Auto lock: the key stays in the encrypted session for the
+              // chosen interval, so the save window and every other extension
+              // page can unlock silently until then. -1 = never lock.
+              if (this.rememberPeriod === -1) {
+                this.settings.cacheMasterPassword(passwordKey, {
+                  forgetTime: -1,
+                });
               } else {
-                this.settings.getCurrentMasterPasswordCacheKey().then(this.secureCache.clear);
+                let check_time = 60000 * this.rememberPeriod; // milliseconds / min
+                this.settings.cacheMasterPassword(passwordKey, {
+                  forgetTime: check_time > 0 ? Date.now() + check_time : check_time,
+                });
               }
               this.settings.saveCurrentDatabaseUsage(dbUsage);
               this.settings.getSetDefaultRememberPeriod(this.rememberPeriod);
               this.showResults(entries);
               if (!quiet) this.busy = false;
               this.masterPassword = '';
+              // Housekeeping that needs an unlocked vault (silent, best effort).
+              this.purgeExpiredRecycleBin();
+              this.consumePendingFill();
             });
         })
         .catch((err) => {
@@ -897,6 +935,17 @@ export default defineComponent({
       <spinner size="medium" :message="$t('Unlocking ') + databaseFileName" />
     </div>
 
+    <!-- Captured logins: shown locked or unlocked, so a login the user
+         dismissed with the window's × is still visible (and savable) here. -->
+    <SavePrompts
+      v-if="!busy"
+      ref="savePrompts"
+      :keepass-service="keepassService"
+      :secure-cache="secureCache"
+      :unlocked-state="unlockedState"
+      :settings="settings"
+    />
+
     <!-- Local-file sync: a small floating button above the footer. The popup opens
          without a user gesture, so the background check cannot read the file; this
          click supplies the gesture and reports what changed. -->
@@ -912,6 +961,20 @@ export default defineComponent({
       <i class="fa fa-refresh" :class="{ 'fa-spin': syncing }" aria-hidden="true" />
     </button>
     <div v-if="syncToast" class="sync-toast">{{ syncToast }}</div>
+
+    <SavePrompts
+      v-if="!busy && isUnlocked"
+      :keepass-service="keepassService"
+      :secure-cache="secureCache"
+      :unlocked-state="unlockedState"
+    />
+
+    <SavePrompts
+      v-if="!busy && isUnlocked"
+      :keepass-service="keepassService"
+      :secure-cache="secureCache"
+      :unlocked-state="unlockedState"
+    />
 
     <!-- Entry List -->
     <EntryList
@@ -1043,7 +1106,7 @@ export default defineComponent({
         <div class="box-bar small plain remember-period-picker">
           <span>
             <label for="rememberPeriodLength">
-              <span>{{ $t('Remember password:') }}</span><span class="remember-period">{{ $t(rememberPeriodText) }}</span>
+              <span>{{ $t('Auto lock:') }}</span><span class="remember-period">{{ $t(rememberPeriodText) }}</span>
             </label>
             <span
               class="remember-scale"

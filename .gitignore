@@ -98,3 +98,6 @@ extension/manifest.json
 !.yarn/releases
 !.yarn/sdks
 !.yarn/versions
+
+# Agent workspace (tests, probes, artifacts)
+.temp/

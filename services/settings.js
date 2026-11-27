@@ -162,10 +162,14 @@ function Settings(secureCache) {
       let forgetTime = args['forgetTime'];
       let savePromise;
       if (forgetTime === -1) {
-        // Forever: store in local storage for persistence
-        savePromise = secureCache.save(key, pw, 'local');
+        // "Never lock": the key must survive a browser restart, so it lives in
+        // local storage; the session copy lets every extension page read it
+        // right away without waiting for the forgetStuff restore sweep.
+        savePromise = secureCache
+          .save(key, pw)
+          .then(() => secureCache.save(key, pw, 'local'));
       } else {
-        // Timed or session: clear any old forever password from local
+        // Timed: clear any old forever password from local
         savePromise = secureCache.clear(key, 'local').then(() => {
           return secureCache.save(key, pw);
         });
@@ -320,7 +324,11 @@ function Settings(secureCache) {
   };
 
   exports.getSetDefaultRememberPeriod = function (rememberPeriod) {
-    return keyGetSetter('rememberPeriod', rememberPeriod, 0, 'number');
+    // The remembered period IS the auto-lock interval now: the key is kept for
+    // this many minutes and the vault locks afterwards. Default: 1 minute.
+    // -1 means "never lock" (key kept for the whole browser session, restored
+    // from local storage across restarts).
+    return keyGetSetter('rememberPeriod', rememberPeriod, 1, 'number');
   };
 
   exports.getSetWebdavServerList = function (serverList) {

@@ -11,7 +11,13 @@ function SecureCacheMemory(protectedMemory) {
 
   function onMessage(serializedSavedState) {
     try {
-      var savedState = protectedMemory.hydrate(serializedSavedState);
+      // The background posts the decrypted value directly (structured-cloned
+      // through the port). Accept both shapes: the serialized string the save
+      // path produces, and the plain value the get path returns.
+      var savedState =
+        typeof serializedSavedState === 'string'
+          ? protectedMemory.hydrate(serializedSavedState)
+          : serializedSavedState;
       var notifier = awaiting.shift();
       if (notifier) notifier(savedState);
     } catch (e) {
@@ -22,23 +28,56 @@ function SecureCacheMemory(protectedMemory) {
   }
 
   // Open a fresh port to the background service worker.
+  //
+  // The port used to be named after the active tab, which works in the action
+  // popup (the "current window" is then the browser window whose tab is active)
+  // but not in an extension popup *window* (chrome.windows.create type:'popup'):
+  // that window's only tab is the extension page itself and the tab query can
+  // come back empty, so no port was ever opened and every cache access looked
+  // like a miss. The background never reads port.name, so any connection works;
+  // the tab-scoped name is kept only as a hint.
+  var attached = false;
+
+  function attach(p) {
+    attached = true;
+    port = p;
+    p.onMessage.addListener(onMessage);
+    p.onDisconnect.addListener(function () {
+      // The port can be dropped when the MV3 service worker is recycled.
+      // Flush pending gets (resolve as cache miss) and reconnect immediately.
+      console.warn('[secureCache] port disconnected, reconnecting');
+      port = null;
+      attached = false;
+      while (awaiting.length) {
+        var n = awaiting.shift();
+        if (n) n(undefined);
+      }
+      connect();
+    });
+  }
+
   function connect() {
+    var settled = false;
+    // If the tab query never calls back (or returns nothing) in a popup
+    // window, still open a port instead of leaving every read as a miss.
+    var fallback = setTimeout(function () {
+      if (settled) return;
+      settled = true;
+      try {
+        attach(chrome.runtime.connect({ name: 'secureCache' }));
+      } catch (e) {}
+    }, 400);
     chrome.tabs.query({ active: true, currentWindow: true }, function (tabs) {
-      if (tabs === undefined || tabs.length === 0) return;
-      var p = chrome.runtime.connect({ name: 'tab' + tabs[0].id });
-      port = p;
-      p.onMessage.addListener(onMessage);
-      p.onDisconnect.addListener(function () {
-        // The port can be dropped when the MV3 service worker is recycled.
-        // Flush pending gets (resolve as cache miss) and reconnect immediately.
-        console.warn('[secureCache] port disconnected, reconnecting');
-        port = null;
-        while (awaiting.length) {
-          var n = awaiting.shift();
-          if (n) n(undefined);
-        }
-        connect();
-      });
+      if (settled) return;
+      settled = true;
+      clearTimeout(fallback);
+      if (tabs === undefined || tabs.length === 0) {
+        try {
+          attach(chrome.runtime.connect({ name: 'secureCache' }));
+        } catch (e) {}
+        return;
+      }
+      attach(chrome.runtime.connect({ name: 'tab' + tabs[0].id }));
     });
   }
 

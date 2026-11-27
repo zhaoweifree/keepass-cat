@@ -297,9 +297,6 @@ export default {
         password: '',
         otp: ''
       };
-      // A captured login pre-fills the form. The password never travels in the
-      // page URL; it rides the encrypted background cache instead.
-      if (queryStr.indexOf('from=capture') >= 0) this.applyCapturePrefill();
     } else {
       this.entry = this.unlockedState.cacheGet('allEntries').filter((entry) => {
         return entry.id == entryId;
@@ -487,29 +484,6 @@ export default {
         if (draft.expires !== undefined) this.expires = !!draft.expires;
         if (draft.expiresAt !== undefined) this.expiresAt = draft.expiresAt || '';
         if (draft.expiryChoice) this.expiryChoice = draft.expiryChoice;
-      } catch (e) {}
-    },
-    // Pulled in a captured login (the in-page "save password" bar) from the
-    // background's encrypted pending record and consumes it, so a later popup
-    // open cannot resurrect the same capture. Going back without saving
-    // deliberately drops it too.
-    async applyCapturePrefill() {
-      if (!this.secureCache || !this.secureCache.get) return;
-      try {
-        const pending = await this.secureCache.get('capture.pending');
-        if (!pending) return;
-        if (pending.username) this.editFields.userName = pending.username;
-        if (pending.password) this.editFields.password = pending.password;
-        const url = pending.url || '';
-        if (url) {
-          this.editFields.url = url.split(/[?#]/)[0];
-          if (!this.editFields.title) {
-            try {
-              this.editFields.title = new URL(url).hostname;
-            } catch (e) {}
-          }
-        }
-        this.secureCache.clear('capture.pending');
       } catch (e) {}
     },
     // Select value: the UUID when known, otherwise the legacy group name.

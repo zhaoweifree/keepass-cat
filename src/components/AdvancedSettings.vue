@@ -199,7 +199,11 @@ export default {
         </label>
       </div>
       <p class="totp-note">
-        {{ $t('When a webpage login succeeds, Keepass Cat shows a small bar offering to save the username and password. Nothing is written until you click Save in that bar.') }}
+        {{
+          $t(
+            'When a webpage login succeeds, a confirmation dialog shows the URL, username and password, all editable. Confirm saves it into the database, Cancel drops it, and closing the dialog leaves it in the extension popup for later. Nothing is written until you confirm.'
+          )
+        }}
       </p>
     </div>
 

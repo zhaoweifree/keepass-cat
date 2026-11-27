@@ -1,27 +1,19 @@
 /*
- * Login capture: notice that the user just submitted a username/password pair,
- * and (once the login looks like it succeeded) offer to save it.
+ * Login capture: notice that the user just submitted a username/password pair
+ * and hand it to the background immediately. The background opens the
+ * standalone save window (a real extension popup window, not an overlay in
+ * this page) as soon as the submit happens — it no longer waits to decide
+ * whether the login "succeeded".
  *
- * Everything starts here in the page. The captured values travel to the
- * background once per attempt (captureSubmit), where they sit encrypted in
- * session storage for a few minutes. The background decides when the login
- * "succeeded":
- *   - a full-page navigation lands on a page without a login form, or
- *   - an SPA login: this frame's own timer notices the password fields are
- *     gone and reports captureSuccess.
- * The background then asks the top frame to render the save bar (showSaveBar).
- * Saving happens in the popup, not here: the bar only hands the candidate over
- * (captureOpen) and the background opens the popup at the new-entry form.
- *
- * This frame never persists anything and never talks to the network; only the
- * background holds the values, encrypted, until they are saved or expire.
+ * Everything starts here in the page. The captured values never persist here
+ * and never go to the network; only the background holds them, encrypted in
+ * session storage, until the save window writes or drops them.
  */
 import { isVisible } from '@/lib/utils.js';
 import {
   collectFields,
   isFillableField,
   isUsernameCandidate,
-  hasVisibleFillablePasswordField,
 } from './fieldDetect.js';
 
 // Re-injections (every autofill drops a fresh copy of this bundle) must not
@@ -35,12 +27,6 @@ var DEDUPE_MS = 8000;
 var lastSentAt = 0;
 var lastSentUser = '';
 var lastSentPassword = '';
-
-// SPA logins never navigate, so the background never sees a "complete" event.
-// After a submit, wait briefly and look again: a login form that vanished
-// means the sign-in went through, one that is still standing means it did not.
-var SPA_CHECK_DELAY_MS = 2500;
-var spaTimer = null;
 
 export function initCapture() {
   if (armed) return;
@@ -167,99 +153,5 @@ function reportCredentials() {
   try {
     chrome.runtime.sendMessage({ m: 'captureSubmit', u: creds.u, p: creds.p });
   } catch (e) {}
-
-  if (spaTimer) clearTimeout(spaTimer);
-  spaTimer = setTimeout(function () {
-    spaTimer = null;
-    // The login form is gone: the SPA login succeeded. A form that is still
-    // standing (wrong password, server refused) stays silent and lets the
-    // background's candidate expire on its own.
-    if (!hasVisibleFillablePasswordField()) {
-      try {
-        chrome.runtime.sendMessage({ m: 'captureSuccess' });
-      } catch (e) {}
-    }
-  }, SPA_CHECK_DELAY_MS);
 }
 
-/*
- * The prompt itself. The background sends it to the top frame only, with the
- * localized labels attached (this frame has no i18n).
- */
-var BAR_ID = '__keepass-cat-save-bar';
-var AUTO_HIDE_MS = 30000;
-var barHideTimer = null;
-
-export function showSaveBar(labels) {
-  if (!document.body) return;
-  dismissSaveBar();
-
-  var labels_ = labels || {};
-  var bar = document.createElement('div');
-  bar.id = BAR_ID;
-  bar.style.cssText = [
-    'position:fixed',
-    'right:16px',
-    'bottom:16px',
-    'z-index:2147483647',
-    'max-width:340px',
-    'box-sizing:border-box',
-    'background:#ffffff',
-    'color:#1f2933',
-    'border:1px solid #d3dbe2',
-    'border-radius:10px',
-    'box-shadow:0 6px 24px rgba(15,30,45,0.25)',
-    'padding:12px 14px',
-    'font:13px/1.45 -apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif',
-  ].join(';');
-
-  var title = document.createElement('div');
-  title.style.cssText = 'font-weight:600;margin-bottom:2px;';
-  title.textContent =
-    (labels_.app ? labels_.app + ' · ' : '') +
-    (labels_.prompt || 'Save this login to Keepass Cat?');
-  bar.appendChild(title);
-
-  var actions = document.createElement('div');
-  actions.style.cssText = 'margin-top:8px;display:flex;gap:8px;';
-
-  var saveBtn = document.createElement('button');
-  saveBtn.type = 'button';
-  saveBtn.style.cssText =
-    'flex:1;padding:6px 10px;border:none;border-radius:6px;background:#4688F1;color:#ffffff;font:inherit;font-weight:600;cursor:pointer;';
-  saveBtn.textContent = labels_.save || 'Save';
-  saveBtn.addEventListener('click', function () {
-    dismissSaveBar();
-    try {
-      chrome.runtime.sendMessage({ m: 'captureOpen' });
-    } catch (e) {}
-  });
-
-  var ignoreBtn = document.createElement('button');
-  ignoreBtn.type = 'button';
-  ignoreBtn.style.cssText =
-    'flex:1;padding:6px 10px;border:1px solid #cfd8e0;border-radius:6px;background:#eef2f6;color:#1f2933;font:inherit;cursor:pointer;';
-  ignoreBtn.textContent = labels_.ignore || 'Ignore';
-  ignoreBtn.addEventListener('click', function () {
-    dismissSaveBar();
-    try {
-      chrome.runtime.sendMessage({ m: 'captureIgnore' });
-    } catch (e) {}
-  });
-
-  actions.appendChild(saveBtn);
-  actions.appendChild(ignoreBtn);
-  bar.appendChild(actions);
-  document.body.appendChild(bar);
-
-  barHideTimer = setTimeout(dismissSaveBar, AUTO_HIDE_MS);
-}
-
-function dismissSaveBar() {
-  if (barHideTimer) {
-    clearTimeout(barHideTimer);
-    barHideTimer = null;
-  }
-  var existing = document.getElementById(BAR_ID);
-  if (existing) existing.remove();
-}

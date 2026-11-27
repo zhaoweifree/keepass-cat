@@ -41,6 +41,14 @@
           :keepass-service="services.keepassService"
           :secure-cache="services.secureCacheMemory"
         />
+        <manage-passwords
+          v-if="show.managePasswords.visible"
+          id="/manage/passwords"
+          :settings="services.settings"
+          :keepass-service="services.keepassService"
+          :secure-cache="services.secureCacheMemory"
+          :unlocked-state="services.unlockedState"
+        />
       </div>
     </div>
   </div>
@@ -57,6 +65,8 @@ import { KeyFileParser } from '$services/keyFileParser.js';
 import { KeepassHeader } from '$services/keepassHeader.js';
 import { KeepassReference } from '$services/keepassReference.js';
 import { KeepassService } from '$services/keepassService.js';
+import { UnlockedState } from '$services/unlockedState.js';
+import { Notifications } from '$services/notifications.js';
 // File Managers
 import { WebdavFileManager } from '$services/webdavFileManager.js';
 import { LocalFileManager } from '$services/localFileManager.js';
@@ -68,6 +78,7 @@ import ManageKeyfiles from '@/components/ManageKeyfiles.vue';
 import AdvancedSettings from '@/components/AdvancedSettings.vue';
 import ExternalAccess from '@/components/ExternalAccess.vue';
 import ImportPasswords from '@/components/ImportPasswords.vue';
+import ManagePasswords from '@/components/ManagePasswords.vue';
 import SvgDefs from '@/components/SvgDefs.vue';
 import { ExtAccess } from '$services/extAccess.js';
 
@@ -93,6 +104,8 @@ const keepassService = new KeepassService(
   passwordFileStoreRegistry,
   keepassReference
 );
+const notifications = new Notifications(settings);
+const unlockedState = new UnlockedState(keepassReference, settings, notifications);
 
 /* beautify preserve:end */
 
@@ -106,6 +119,7 @@ export default {
     AdvancedSettings,
     ExternalAccess,
     ImportPasswords,
+    ManagePasswords,
     SvgDefs,
   },
   data() {
@@ -120,6 +134,7 @@ export default {
         localFileManager,
         passwordFileStoreRegistry,
         keepassService,
+        unlockedState,
         extAccess: new ExtAccess(),
       },
       show: {
@@ -139,6 +154,9 @@ export default {
           visible: false,
         },
         importPasswords: {
+          visible: false,
+        },
+        managePasswords: {
           visible: false,
         },
       },
@@ -176,6 +194,11 @@ export default {
         route: '/import',
         name: 'Import Passwords',
         var: this.show.importPasswords,
+      },
+      {
+        route: '/manage/passwords',
+        name: 'Manage Passwords',
+        var: this.show.managePasswords,
       },
     ]);
     this.routes = this.$router.routes; // HACK since Vue doesn't notice changes in

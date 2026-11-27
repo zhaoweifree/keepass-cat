@@ -1,6 +1,6 @@
 import { isVisible, parseUrl } from '@/lib/utils.js';
 import { initInlineIcon } from './icon.js';
-import { initCapture, showSaveBar } from './capture.js';
+import { initCapture } from './capture.js';
 import {
   collectFields,
   qualifiesForUsernameOnly,
@@ -89,13 +89,6 @@ window.__keepassCatMessageListener = function (message, sender, sendResponse) {
     // The popup captured the tab and wants to know where the QR codes probably
     // are, so it can decode a few small crops instead of the whole screen.
     sendResponse(collectQrCandidates());
-    return;
-  }
-
-  if (message.m == 'showSaveBar') {
-    // The background decided the login just succeeded and wants the save
-    // prompt rendered. It targets the top frame only.
-    showSaveBar(message.labels);
     return;
   }
 

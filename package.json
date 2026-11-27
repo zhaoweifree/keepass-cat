@@ -20,6 +20,8 @@
     "build:js": "vite build --config vite.config.content.mts",
     "build:web": "vite build",
     "build:all": "node scripts/build-all.js",
+    "pack": "node scripts/package.mjs",
+    "pack:watch": "node scripts/package.mjs --watch",
     "format": "eslint --fix --ext .ts,.js,.vue,.html src/ scripts/ services/ background/",
     "pack:zip": "rm -f extension.zip && zip -r extension.zip extension/*"
   },

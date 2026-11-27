@@ -29,6 +29,14 @@
       :settings="settings"
       :links="links"
     />
+    <save-capture
+      v-if="show.saveCapture.visible"
+      id="/save/:id"
+      :keepass-service="keepassService"
+      :secure-cache="secureCache"
+      :unlocked-state="unlockedState"
+      :settings="settings"
+    />
     <!-- End Router View -->
   </div>
 </template>
@@ -53,6 +61,7 @@ import { LocalFileManager } from '$services/localFileManager.js';
 import Unlock from '@/components/Unlock.vue';
 import Startup from '@/components/Startup.vue';
 import EntryEdit from '@/components/EntryEdit.vue';
+import SaveCapture from '@/components/SaveCapture.vue';
 import SvgDefs from '@/components/SvgDefs.vue';
 import { reactive } from 'vue';
 import { useRouter } from '@/lib/useRouter.js';
@@ -94,6 +103,9 @@ const show = reactive({
   entryEdit: {
     visible: false,
   },
+  saveCapture: {
+    visible: false,
+  },
 });
 
 const $router = useRouter();
@@ -111,18 +123,28 @@ $router.registerRoutes([
     route: '/entry-edit/:entryId',
     var: show.entryEdit,
   },
+  {
+    route: '/save/:id',
+    var: show.saveCapture,
+  },
 ]);
 const LAST_UNLOCK_ROUTE_KEY = 'keepassCat.lastUnlockRoute';
 
-// Open straight into the unlock screen the user last used, so the popup is the
-// right size from the first paint. The choice is checked afterwards and only
-// corrected when it no longer matches (database removed / different file picked).
-let initialRoute = '/';
+// The standalone save window opens this page with ?captureSave=<queue id>.
+// That route comes first and is never replaced by the "last unlock screen"
+// restore below — the window exists to save exactly one login.
+let captureSaveId = '';
 try {
-  const stored = localStorage.getItem(LAST_UNLOCK_ROUTE_KEY);
-  if (stored && $router.parse(stored)) initialRoute = stored;
-} catch (e) {
-  // localStorage can be unavailable; fall back to the startup screen.
+  captureSaveId = new URLSearchParams(window.location.search).get('captureSave') || '';
+} catch (e) {}
+let initialRoute = captureSaveId ? '/save/' + captureSaveId : '/';
+if (!captureSaveId) {
+  try {
+    const stored = localStorage.getItem(LAST_UNLOCK_ROUTE_KEY);
+    if (stored && $router.parse(stored)) initialRoute = stored;
+  } catch (e) {
+    // localStorage can be unavailable; fall back to the startup screen.
+  }
 }
 $router.route(initialRoute);
 
@@ -139,7 +161,7 @@ $router.onShow = (parsed) => {
   }
 };
 
-if (initialRoute !== '/') {
+if (!captureSaveId && initialRoute !== '/') {
   settings
     .getCurrentDatabaseChoice()
     .then((info) => {

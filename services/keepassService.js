@@ -1298,6 +1298,11 @@ function KeepassService(keepassHeader, settings, passwordFileStoreRegistry, keep
           userName: readKdbxFieldValue(entry.fields.get('UserName')),
           // The row falls back to the URL when a deleted entry has no title.
           url: readKdbxFieldValue(entry.fields.get('URL')),
+          // When the 90-day purge will take it away, so the bin view can show it.
+          deletedAt:
+            entry.times && entry.times.deletedTime
+              ? new Date(entry.times.deletedTime).toISOString()
+              : null,
         };
       });
       return { groups: groups, entries: entries };
@@ -1396,6 +1401,35 @@ function KeepassService(keepassHeader, settings, passwordFileStoreRegistry, keep
       bin.entries.splice(0, bin.entries.length);
       bin.groups.splice(0, bin.groups.length);
       return _db.save();
+    });
+  };
+
+  /*
+   * Drops recycle-bin entries older than `days` (90 by default). KDBX stamps
+   * every entry moved into the bin with a deletedTime; entries without one are
+   * left alone. Resolves to the number purged plus a save buffer when anything
+   * changed, so callers write the vault only when needed.
+   */
+  my.purgeExpiredRecycleBin = function (days) {
+    return my.ensureDbLoaded().then(function () {
+      var bin = recycleBinGroup();
+      if (!bin) return { deleted: 0 };
+      var cutoff = Date.now() - (days || 90) * 86400000;
+      var deleted = 0;
+      bin.entries.slice().forEach(function (entry) {
+        var deletedAt =
+          entry.times && entry.times.deletedTime
+            ? new Date(entry.times.deletedTime).getTime()
+            : null;
+        if (deletedAt !== null && !isNaN(deletedAt) && deletedAt <= cutoff) {
+          removePermanently(entry);
+          deleted++;
+        }
+      });
+      if (!deleted) return { deleted: 0 };
+      return _db.save().then(function (buffer) {
+        return { deleted: deleted, buffer: buffer };
+      });
     });
   };
 
@@ -1605,6 +1639,165 @@ function KeepassService(keepassHeader, settings, passwordFileStoreRegistry, keep
     if (!entry) return Promise.reject(new Error('Entry not found'));
     target.entries.push(entry);
     return _db.save();
+    });
+  };
+
+  /*
+   * Batch operations for the manage-passwords page. All of them mutate the
+   * in-memory database once and save once, so a hundred selected entries cost
+   * one write, not a hundred. Entries that vanished since the list was read
+   * are skipped silently; the caller gets the number that actually acted.
+   */
+  my.deleteEntries = function (entryIds) {
+    return my.ensureDbLoaded().then(function () {
+      return settings.getSetRecycleBinEnabled().then(function (enabled) {
+        applyRecycleBinFlag(enabled);
+        var acted = 0;
+        (entryIds || []).forEach(function (id) {
+          var entry = findKdbxEntryById(id);
+          if (!entry) return;
+          if (isInRecycleBin(entry)) removePermanently(entry);
+          else _db.remove(entry);
+          acted++;
+        });
+        if (!acted) return { buffer: null, acted: 0 };
+        return _db.save().then(function (buffer) {
+          return { buffer: buffer, acted: acted };
+        });
+      });
+    });
+  };
+
+  my.moveEntriesToGroup = function (entryIds, uuidOrGroupName) {
+    return my.ensureDbLoaded().then(function () {
+      var target = resolveGroup(uuidOrGroupName);
+      if (!target) return Promise.reject(new Error(i18n.t('Group not found')));
+      var acted = 0;
+      (entryIds || []).forEach(function (id) {
+        var entry = findKdbxEntryById(id);
+        if (!entry || entry.parentGroup === target) return;
+        var container = entry.parentGroup.entries;
+        var index = container.indexOf(entry);
+        if (index >= 0) container.splice(index, 1);
+        // kdbxweb locates an entry through entry.parentGroup on every later
+        // mutation (remove, history, ...), so the back-reference must follow
+        // the new container or the next delete silently does nothing.
+        entry.parentGroup = target;
+        target.entries.push(entry);
+        acted++;
+      });
+      if (!acted) return { buffer: null, acted: 0 };
+      return _db.save().then(function (buffer) {
+        return { buffer: buffer, acted: acted };
+      });
+    });
+  };
+
+  /*
+   * The entries the export needs, with protected values decrypted: the caller
+   * (the manage page) formats them into CSV. The decrypted rows never persist
+   * anywhere — they live in this call's return value only.
+   */
+  my.exportEntries = function (entryIds) {
+    return my.ensureDbLoaded().then(function () {
+      var wanted = {};
+      var all = entryIds && entryIds.length;
+      (entryIds || []).forEach(function (id) {
+        wanted[id] = true;
+      });
+      var rows = [];
+      function walk(group, path) {
+        var name = (group && group.name) || '';
+        var groupPath = path ? path + '/' + name : name;
+        (group.entries || []).forEach(function (e) {
+          if (e.uuid && !e.uuid.empty) {
+            var id = convertArrayToUUID(Base64.decode(e.uuid.id));
+            if (all && !wanted[id]) return;
+            var get = function (field) {
+              var value = e.fields.get(field);
+              if (value === undefined) return '';
+              if (value && typeof value.getText === 'function') return value.getText();
+              return String(value);
+            };
+            rows.push({
+              group: groupPath,
+              title: get('Title'),
+              userName: get('UserName'),
+              password: get('Password'),
+              url: get('URL'),
+              notes: get('Notes'),
+            });
+          }
+        });
+        (group.groups || []).forEach(function (sub) {
+          walk(sub, groupPath);
+        });
+      }
+      _db.groups.forEach(function (g) {
+        walk(g, '');
+      });
+      return rows;
+    });
+  };
+
+  /* Two login URLs match after the usual normalisation: scheme and host
+   * lowercased, query/fragment dropped, trailing slashes ignored. Chrome's own
+   * password manager compares sites the same way. */
+  function normalizeLoginUrl(value) {
+    var raw = String(value == null ? '' : value).trim();
+    if (!raw) return '';
+    try {
+      var parsed = new URL(raw);
+      var path = parsed.pathname.replace(/\/+$/, '');
+      return (parsed.protocol + '//' + parsed.host + path).toLowerCase();
+    } catch (e) {
+      return raw.toLowerCase().replace(/\/+$/, '');
+    }
+  }
+
+  function kdbxFieldText(entry, name) {
+    var value = entry.fields.get(name);
+    if (value === undefined) return '';
+    if (value && typeof value.getText === 'function') return value.getText();
+    return String(value);
+  }
+
+  /*
+   * Finds the saved entry a just-submitted login belongs to: same normalised
+   * URL and the same username. The save window uses this to choose between
+   * "already saved" (password matches too), "update the password" and "save as
+   * new". Entries in the recycle bin never match.
+   */
+  my.findMatchingEntry = function (url, userName, password) {
+    return my.ensureDbLoaded().then(function () {
+      var targetUrl = normalizeLoginUrl(url);
+      var targetUser = String(userName == null ? '' : userName).trim();
+      if (!targetUrl && !targetUser) return null;
+      var found = null;
+      function walk(group, path) {
+        if (found) return;
+        var name = (group && group.name) || '';
+        var groupPath = path ? path + '/' + name : name;
+        (group.entries || []).forEach(function (e) {
+          if (found || !e.uuid || e.uuid.empty) return;
+          if (isInRecycleBin(e)) return;
+          if (normalizeLoginUrl(kdbxFieldText(e, 'URL')) !== targetUrl) return;
+          if (String(kdbxFieldText(e, 'UserName')).trim() !== targetUser) return;
+          found = {
+            id: convertArrayToUUID(Base64.decode(e.uuid.id)),
+            title: kdbxFieldText(e, 'Title'),
+            groupPath: groupPath,
+            passwordMatches: kdbxFieldText(e, 'Password') === String(password == null ? '' : password),
+          };
+        });
+        (group.groups || []).forEach(function (sub) {
+          walk(sub, groupPath);
+        });
+      }
+      _db.groups.forEach(function (g) {
+        walk(g, '');
+      });
+      return found;
     });
   };
 
