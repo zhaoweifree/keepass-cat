@@ -1,6 +1,7 @@
 <script>
 import { setIgnoreExpired } from '@/lib/matchLevel.js';
 import { setBadgeText, setBadgeBackgroundColor } from '@/lib/browser.js';
+import * as resumeState from '@/lib/resumeState.js';
 
 import EntryList from '@/components/EntryList.vue';
 import BrowseEntries from '@/components/BrowseEntries.vue';
@@ -396,6 +397,11 @@ export default defineComponent({
           this.unlockedState.cacheSet('priorityEntries', []);
           this.secureCache.clear('secureCache.entries');
           this.secureCache.clear('secureCache.entries', 'local');
+          // The remembered screen belongs to the previous database.
+          resumeState.clearAll();
+          if (this.secureCache && this.secureCache.clear) {
+            this.secureCache.clear('resume.draft');
+          }
           this.databaseFileName = db.title;
           this.isUnlocked = false;
           this.showBrowse = false;
@@ -424,10 +430,18 @@ export default defineComponent({
     toggleBrowse() {
       this.showBrowse = !this.showBrowse;
       this.unlockedState.cacheSet('showBrowse', this.showBrowse);
+      // Survive a popup close: reopening lands on the same list/browse view.
+      resumeState.setShowBrowse(this.showBrowse);
     },
     forgetPassword() {
       this.showBrowse = false;
       this.unlockedState.cacheSet('showBrowse', false);
+      // An intentional lock drops the session restore too: a typed-but-unsaved
+      // draft must not come back after the next unlock.
+      resumeState.clearAll();
+      if (this.secureCache && this.secureCache.clear) {
+        this.secureCache.clear('resume.draft');
+      }
       this.settings.getCurrentMasterPasswordCacheKey().then((key) => {
         if (key !== null) {
           this.secureCache.clear(key);
@@ -500,6 +514,50 @@ export default defineComponent({
       } else {
         setBadgeText({ text: '' });
       }
+
+      // A login was captured on a webpage and the user asked to save it, or
+      // the popup had an edit form open when it was last closed. Either way
+      // the vault is unlocked now, so jump to the right screen.
+      this.routeAfterUnlock();
+    },
+    // What to show right after a successful unlock. An explicit "save this
+    // login" request wins; otherwise the screen the user last had open is
+    // restored (session continuity), provided it still makes sense.
+    async routeAfterUnlock() {
+      let pending = null;
+      try {
+        pending = this.secureCache && this.secureCache.get ? await this.secureCache.get('capture.pending') : null;
+      } catch (e) {
+        pending = null;
+      }
+      if (pending && pending.url) {
+        this.$router.route('/entry-edit/new?from=capture');
+        return;
+      }
+      let state = null;
+      try {
+        state = await resumeState.loadFresh();
+      } catch (e) {
+        state = null;
+      }
+      if (!state) return;
+      if (state.showBrowse) this.showBrowse = true;
+      const route = state.route || '';
+      if (route.indexOf('/entry-edit/') !== 0) return;
+      // An existing entry may have been deleted meanwhile; 'new' always works.
+      const entryId = route.substring('/entry-edit/'.length).split('?')[0];
+      const entries = this.unlockedState.cacheGet('allEntries') || [];
+      const stillThere =
+        entryId === 'new' ||
+        entries.some(function (entry) {
+          return String(entry.id) === entryId;
+        });
+      if (!stillThere) {
+        resumeState.clearAll();
+        return;
+      }
+      resumeState.beginResume(route);
+      this.$router.route(route);
     },
     silentRefresh(cachedEntries) {
       // Auto-sync: after showing cached entries, quietly re-fetch from the backend

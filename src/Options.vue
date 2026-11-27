@@ -34,6 +34,13 @@
           :ext-access="services.extAccess"
           :secure-cache="services.secureCacheMemory"
         />
+        <import-passwords
+          v-if="show.importPasswords.visible"
+          id="/import"
+          :settings="services.settings"
+          :keepass-service="services.keepassService"
+          :secure-cache="services.secureCacheMemory"
+        />
       </div>
     </div>
   </div>
@@ -47,6 +54,9 @@ import { ProtectedMemory } from '$services/protectedMemory';
 import { SecureCacheMemory } from '$services/secureCacheMemory.js';
 import { PasswordFileStoreRegistry } from '$services/passwordFileStore.js';
 import { KeyFileParser } from '$services/keyFileParser.js';
+import { KeepassHeader } from '$services/keepassHeader.js';
+import { KeepassReference } from '$services/keepassReference.js';
+import { KeepassService } from '$services/keepassService.js';
 // File Managers
 import { WebdavFileManager } from '$services/webdavFileManager.js';
 import { LocalFileManager } from '$services/localFileManager.js';
@@ -57,6 +67,7 @@ import ManageDatabases from '@/components/ManageDatabases.vue';
 import ManageKeyfiles from '@/components/ManageKeyfiles.vue';
 import AdvancedSettings from '@/components/AdvancedSettings.vue';
 import ExternalAccess from '@/components/ExternalAccess.vue';
+import ImportPasswords from '@/components/ImportPasswords.vue';
 import SvgDefs from '@/components/SvgDefs.vue';
 import { ExtAccess } from '$services/extAccess.js';
 
@@ -64,6 +75,8 @@ const protectedMemory = new ProtectedMemory();
 const secureCacheMemory = new SecureCacheMemory(protectedMemory);
 const settings = new Settings(secureCacheMemory);
 const keyFileParser = new KeyFileParser();
+const keepassHeader = new KeepassHeader(settings);
+const keepassReference = new KeepassReference();
 
 // File Managers
 const webdavFileManager = new WebdavFileManager(settings);
@@ -72,6 +85,13 @@ const localFileManager = new LocalFileManager(settings);
 const passwordFileStoreRegistry = new PasswordFileStoreRegistry(
   webdavFileManager,
   localFileManager
+);
+
+const keepassService = new KeepassService(
+  keepassHeader,
+  settings,
+  passwordFileStoreRegistry,
+  keepassReference
 );
 
 /* beautify preserve:end */
@@ -85,6 +105,7 @@ export default {
     ManageKeyfiles,
     AdvancedSettings,
     ExternalAccess,
+    ImportPasswords,
     SvgDefs,
   },
   data() {
@@ -98,6 +119,7 @@ export default {
         webdavFileManager,
         localFileManager,
         passwordFileStoreRegistry,
+        keepassService,
         extAccess: new ExtAccess(),
       },
       show: {
@@ -114,6 +136,9 @@ export default {
           visble: false,
         },
         externalAccess: {
+          visible: false,
+        },
+        importPasswords: {
           visible: false,
         },
       },
@@ -146,6 +171,11 @@ export default {
         route: '/external-access',
         name: 'External Access',
         var: this.show.externalAccess,
+      },
+      {
+        route: '/import',
+        name: 'Import Passwords',
+        var: this.show.importPasswords,
       },
     ]);
     this.routes = this.$router.routes; // HACK since Vue doesn't notice changes in

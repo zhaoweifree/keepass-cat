@@ -22,6 +22,9 @@ export default function () {
       }
       this.routeStack.push(parsed);
       this.show(parsed._path);
+      // Consumers that track "what screen is open" install a hook; the popup
+      // uses it to remember the entry-edit route across popup closes.
+      if (typeof this.onShow === 'function') this.onShow(parsed);
     } else {
       console.error(path + ' is not a valid path.');
     }
@@ -44,6 +47,10 @@ export default function () {
     if (this.routeStack.length) {
       let last = this.routeStack[this.routeStack.length - 1];
       this.show(last._path);
+      // goBack() skips route(), so the onShow hook must be called here too:
+      // popping back to the list is what tells the popup to forget the edit
+      // route it was remembering.
+      if (typeof this.onShow === 'function') this.onShow(last);
     }
   };
 

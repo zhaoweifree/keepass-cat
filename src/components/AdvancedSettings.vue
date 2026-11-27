@@ -11,6 +11,7 @@ export default {
       clipboardExpireEnabled: true,
       autofillShortcut: true,
       inlineIconEnabled: true,
+      savePromptEnabled: true,
       autoFillOnLoad: false,
       ignoreExpired: true,
       recycleBinEnabled: true,
@@ -56,6 +57,9 @@ export default {
     saveInlineIconEnabled() {
       this.settings.getSetInlineIconEnabled(this.inlineIconEnabled);
     },
+    saveSavePromptEnabled() {
+      this.settings.getSetSavePromptEnabled(this.savePromptEnabled);
+    },
     saveAutoFillOnLoad() {
       this.settings.getSetAutoFillOnLoad(this.autoFillOnLoad);
     },
@@ -80,6 +84,9 @@ export default {
       })
       this.settings.getSetInlineIconEnabled().then(val => {
         this.inlineIconEnabled = val
+      })
+      this.settings.getSetSavePromptEnabled().then(val => {
+        this.savePromptEnabled = val
       })
       this.settings.getSetAutoFillOnLoad().then(val => {
         this.autoFillOnLoad = val
@@ -173,6 +180,26 @@ export default {
       </div>
       <p class="totp-note">
         {{ $t('Adds a small key button to the username field of login forms, so an entry can be filled without opening the extension.') }}
+      </p>
+    </div>
+
+    <div class="box-bar roomy">
+      <h4>{{ $t('Save login prompt') }}</h4>
+    </div>
+    <div class="box-bar roomy lighter">
+      <div class="switch">
+        <label>
+          <input
+            v-model="savePromptEnabled"
+            type="checkbox"
+            @change="saveSavePromptEnabled"
+          >
+          <span class="lever" />
+          {{ $t('Prompt to save the password after a successful login') }}
+        </label>
+      </div>
+      <p class="totp-note">
+        {{ $t('When a webpage login succeeds, Keepass Cat shows a small bar offering to save the username and password. Nothing is written until you click Save in that bar.') }}
       </p>
     </div>
 

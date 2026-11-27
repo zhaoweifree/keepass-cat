@@ -3,6 +3,7 @@ import GoBack from '@/components/GoBack.vue';
 import { Otp } from '@/lib/otp.js';
 import { scanVisibleTabForOtpUrls } from '@/lib/qrScan.js';
 import { i18n } from '@/services/i18n';
+import { takeResume, RESUME_TTL_MS } from '@/lib/resumeState.js';
 
 // An error toast clears itself after this long, leaving the user on the form so
 // they can fix the problem. Success/progress toasts are driven elsewhere.
@@ -127,6 +128,10 @@ export default {
       customFieldsLoading: false,
       customFieldsLoadError: '',
       customKeySeq: 1,
+      // Session continuity: the route this editor is showing (a saved draft is
+      // only applied to this exact path) and the debounce timer for writing it.
+      draftPath: '',
+      draftTimer: null,
     };
   },
   computed: {
@@ -220,6 +225,33 @@ export default {
       return !!this.viewingHistory && !this.historyRestore;
     },
   },
+  // Chrome destroys the popup document when it closes, taking unsaved form
+  // input with it. Everything editable in this view feeds a draft that is
+  // debounced into the encrypted session cache, so reopening the popup on the
+  // same entry continues exactly where it stopped.
+  watch: {
+    editFields: {
+      deep: true,
+      handler() {
+        this.scheduleDraftSave();
+      },
+    },
+    selectedGroupUuid() {
+      this.scheduleDraftSave();
+    },
+    customFields: {
+      deep: true,
+      handler() {
+        this.scheduleDraftSave();
+      },
+    },
+    expires() {
+      this.scheduleDraftSave();
+    },
+    expiryChoice() {
+      this.scheduleDraftSave();
+    },
+  },
   mounted() {
     // The form is remounted per entry, but reset explicitly as well so a
     // revealed password can never carry over to the next entry.
@@ -242,6 +274,10 @@ export default {
     let entryId = qIdx >= 0 ? rawEntryId.substring(0, qIdx) : rawEntryId;
     let queryStr = qIdx >= 0 ? rawEntryId.substring(qIdx + 1) : '';
     this.fromBrowse = queryStr.indexOf('from=browse') >= 0;
+    // The draft is keyed by the raw route segment (query included), the same
+    // string the router hands to onShow when it persists the route.
+    this.draftPath = '/entry-edit/' + rawEntryId;
+    const resuming = takeResume(this.draftPath);
     // Parse title and url from query params
     var queryTitle = '', queryUrl = '';
     try {
@@ -261,6 +297,9 @@ export default {
         password: '',
         otp: ''
       };
+      // A captured login pre-fills the form. The password never travels in the
+      // page URL; it rides the encrypted background cache instead.
+      if (queryStr.indexOf('from=capture') >= 0) this.applyCapturePrefill();
     } else {
       this.entry = this.unlockedState.cacheGet('allEntries').filter((entry) => {
         return entry.id == entryId;
@@ -346,11 +385,20 @@ export default {
       this.selectedGroupUuid = this.resolveEntryGroupUuid(this.entry);
     }
     // Custom fields only exist for saved entries; a new entry starts empty.
+    // A restored draft carries its own rows, so apply it only after the stored
+    // rows finished loading (otherwise the load would overwrite the draft).
     if (!this.isNew && this.entry) {
-      this.loadCustomFields(this.entry.id);
+      const loading = this.loadCustomFields(this.entry.id);
+      if (resuming) Promise.resolve(loading).then(() => this.restoreDraft());
+    } else if (this.isNew && resuming) {
+      this.restoreDraft();
     }
   },
   beforeUnmount() {
+    // Leaving the form deliberately (back, save, delete all route back to the
+    // list) ends the draft; a popup close never reaches this hook, which is
+    // exactly why the draft lives in storage.
+    this.clearDraft();
     if (this.messageTimer) clearTimeout(this.messageTimer);
     if (this.navTimer) clearTimeout(this.navTimer);
     this.messageTimer = null;
@@ -359,6 +407,111 @@ export default {
     document.removeEventListener('click', this.closeHistoryMenu);
   },
   methods: {
+    // --- session continuity (popup close/reopen) ---
+    // Debounced writer for the form draft. Typing fires this on every change;
+    // the 400ms window keeps the secure-cache roundtrip off the keystroke path.
+    scheduleDraftSave() {
+      if (!this.draftPath) return;
+      if (this.draftTimer) clearTimeout(this.draftTimer);
+      this.draftTimer = setTimeout(() => {
+        this.draftTimer = null;
+        this.saveDraftNow();
+      }, 400);
+    },
+    saveDraftNow() {
+      if (!this.secureCache || !this.secureCache.save) return;
+      // A previewed history version is a read-only view, not work in progress.
+      if (this.viewingHistory && !this.historyRestore) return;
+      if (!this.isNew && !this.entry) return;
+      const fields = this.editFields || {};
+      this.secureCache.save('resume.draft', {
+        path: this.draftPath,
+        at: Date.now(),
+        fields: {
+          title: fields.title || '',
+          userName: fields.userName || '',
+          url: fields.url || '',
+          notes: fields.notes || '',
+          password: fields.password || '',
+          otp: fields.otp || '',
+        },
+        groupUuid: this.selectedGroupUuid || '',
+        custom: this.customFields.map((row) => ({
+          name: row.name || '',
+          value: row.value || '',
+          isProtected: !!row.isProtected,
+          originalName: row.originalName || null,
+        })),
+        expires: !!this.expires,
+        expiresAt: this.expiresAt || '',
+        expiryChoice: this.expiryChoice || 'never',
+      });
+    },
+    clearDraft() {
+      if (this.draftTimer) {
+        clearTimeout(this.draftTimer);
+        this.draftTimer = null;
+      }
+      if (this.secureCache && this.secureCache.clear) this.secureCache.clear('resume.draft');
+    },
+    // Applies the draft the router resumed, if one belongs to this exact route.
+    async restoreDraft() {
+      if (!this.secureCache || !this.secureCache.get) return;
+      try {
+        const draft = await this.secureCache.get('resume.draft');
+        if (!draft || draft.path !== this.draftPath) return;
+        if (typeof draft.at === 'number' && Date.now() - draft.at > RESUME_TTL_MS) {
+          this.secureCache.clear('resume.draft');
+          return;
+        }
+        const restoredFields = draft.fields || {};
+        ['title', 'userName', 'url', 'notes', 'password', 'otp'].forEach((key) => {
+          if (restoredFields[key] !== undefined) this.editFields[key] = restoredFields[key];
+        });
+        if (restoredFields.otp) this.otpEditing = true;
+        if (
+          draft.groupUuid &&
+          this.groups.some((group) => this.groupOptionValue(group) === draft.groupUuid)
+        ) {
+          this.selectedGroupUuid = draft.groupUuid;
+        }
+        if (Array.isArray(draft.custom)) {
+          this.customFields = draft.custom.map((row) => ({
+            key: this.customKeySeq++,
+            name: row.name || '',
+            value: row.value || '',
+            isProtected: !!row.isProtected,
+            originalName: row.originalName || null,
+          }));
+        }
+        if (draft.expires !== undefined) this.expires = !!draft.expires;
+        if (draft.expiresAt !== undefined) this.expiresAt = draft.expiresAt || '';
+        if (draft.expiryChoice) this.expiryChoice = draft.expiryChoice;
+      } catch (e) {}
+    },
+    // Pulled in a captured login (the in-page "save password" bar) from the
+    // background's encrypted pending record and consumes it, so a later popup
+    // open cannot resurrect the same capture. Going back without saving
+    // deliberately drops it too.
+    async applyCapturePrefill() {
+      if (!this.secureCache || !this.secureCache.get) return;
+      try {
+        const pending = await this.secureCache.get('capture.pending');
+        if (!pending) return;
+        if (pending.username) this.editFields.userName = pending.username;
+        if (pending.password) this.editFields.password = pending.password;
+        const url = pending.url || '';
+        if (url) {
+          this.editFields.url = url.split(/[?#]/)[0];
+          if (!this.editFields.title) {
+            try {
+              this.editFields.title = new URL(url).hostname;
+            } catch (e) {}
+          }
+        }
+        this.secureCache.clear('capture.pending');
+      } catch (e) {}
+    },
     // Select value: the UUID when known, otherwise the legacy group name.
     groupOptionValue(group) {
       if (!group) return '';
@@ -886,6 +1039,8 @@ export default {
     async persist(newBuffer, message, dwellMs) {
       this.showMessage('progress', this.$t('Uploading...'));
       await this.keepassService.uploadDatabase(newBuffer);
+      // The work is saved, so the resumed draft is done with.
+      this.clearDraft();
 
       // Refresh cache from server to avoid re-unlock spinner
       try {
@@ -918,6 +1073,8 @@ export default {
       try {
         let newBuffer = await this.keepassService.deleteEntry(this.entry.id);
         await this.keepassService.uploadDatabase(newBuffer);
+        // The entry is gone; any draft keyed to it must not resurrect it.
+        this.clearDraft();
         // Refresh cache from server
         try {
           let freshEntries = await this.keepassService.reparseLocal();

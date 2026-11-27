@@ -6,7 +6,14 @@ var isFirefox = navigator.userAgent.includes('Firefox');
 var actionApi = (typeof chrome !== 'undefined' && (chrome.action || chrome.browserAction)) || {};
 
 export function openPopup() {
-  (actionApi).openPopup?.();
+  // Returns whatever the browser API returns (a Promise in Chrome MV3) so the
+  // caller can detect a refused open (no valid user gesture, Firefox) and fall
+  // back to a notification.
+  try {
+    return actionApi.openPopup?.();
+  } catch (e) {
+    return undefined;
+  }
 }
 
 export function setBadgeText(details) {

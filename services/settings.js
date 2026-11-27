@@ -347,6 +347,12 @@ function Settings(secureCache) {
     return keyGetSetter('autoFillOnLoad', enabled, false, 'boolean');
   };
 
+  // Prompt to save a login after the sign-in on a webpage succeeded. On by
+  // default: nothing is ever stored until the user clicks Save on the prompt.
+  exports.getSetSavePromptEnabled = function (enabled) {
+    return keyGetSetter('savePromptEnabled', enabled, true, 'boolean');
+  };
+
   // Expired entries stay in the database but stop matching pages. On by default:
   // an expired entry is a password the user asked to retire.
   exports.getSetIgnoreExpired = function (enabled) {

@@ -56,6 +56,7 @@ import EntryEdit from '@/components/EntryEdit.vue';
 import SvgDefs from '@/components/SvgDefs.vue';
 import { reactive } from 'vue';
 import { useRouter } from '@/lib/useRouter.js';
+import { saveRoute, clearRoute } from '@/lib/resumeState.js';
 
 const links = new Links();
 const protectedMemory = new ProtectedMemory();
@@ -124,6 +125,19 @@ try {
   // localStorage can be unavailable; fall back to the startup screen.
 }
 $router.route(initialRoute);
+
+// Session continuity: remember the entry-edit route so closing the popup
+// mid-edit and reopening it lands back on the same form (the draft itself is
+// stored by EntryEdit through the encrypted cache). Installed after the boot
+// route above so the initial unlock screen never overwrites saved state.
+$router.onShow = (parsed) => {
+  if (parsed._path === '/entry-edit/:entryId') {
+    saveRoute('/entry-edit/' + parsed.entryId);
+  } else {
+    // List / lock screens: the edit form is no longer on display.
+    clearRoute();
+  }
+};
 
 if (initialRoute !== '/') {
   settings

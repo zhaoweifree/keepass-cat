@@ -1466,6 +1466,103 @@ function KeepassService(keepassHeader, settings, passwordFileStoreRegistry, keep
   };
 
   /*
+   * Duplicate key for the CSV import: same saved URL *and* username means "this
+   * login is already there". A URL without scheme would never match its saved
+   * twin written with one, so the comparison runs on trimmed, lowercased
+   * values. Both halves empty cannot identify anything, so it never counts.
+   */
+  function importDuplicateKey(url, userName) {
+    var u = String(url == null ? '' : url).trim().toLowerCase();
+    var n = String(userName == null ? '' : userName).trim();
+    if (!u && !n) return null;
+    return u + '\n' + n;
+  }
+
+  /*
+   * Resolves a slash-separated group path ("Internet/Email") from the import
+   * root down, creating any missing level. Group creation is in-memory only —
+   * one _db.save() at the end persists the whole import. The cache keeps a
+   * hundred rows with the same folder from walking the tree a hundred times.
+   */
+  var importGroupCache = {};
+  function resolveImportGroup(pathText) {
+    var segments = String(pathText == null ? '' : pathText)
+      .split(/[\\/]/)
+      .map(function (segment) {
+        return segment.trim();
+      })
+      .filter(Boolean);
+    var current = _db.getDefaultGroup();
+    if (!segments.length) return current;
+    var cacheKey = segments.join('/');
+    if (importGroupCache[cacheKey]) return importGroupCache[cacheKey];
+    segments.forEach(function (segment) {
+      var child = null;
+      for (var i = 0; i < current.groups.length; i++) {
+        if (current.groups[i].name === segment) {
+          child = current.groups[i];
+          break;
+        }
+      }
+      current = child || _db.createGroup(current, segment);
+    });
+    importGroupCache[cacheKey] = current;
+    return current;
+  }
+
+  /*
+   * Batch import used by the settings page's CSV import. Rows come from
+   * lib/csvImport.js; entries already present in the database (the parsed
+   * list the caller holds) and rows imported earlier in this same batch both
+   * count as duplicates when skipDuplicates is on. All entries are created on
+   * the in-memory database and persisted by a single save.
+   *
+   * Resolves { buffer, imported, skipped }; buffer is null when nothing was
+   * imported, so the caller can skip the write-back entirely.
+   */
+  my.importEntries = function (rows, options) {
+    return my.ensureDbLoaded().then(function () {
+      var opts = options || {};
+      var seen = {};
+      (opts.existingEntries || []).forEach(function (existing) {
+        var key = importDuplicateKey(existing.url, existing.userName);
+        if (key) seen[key] = true;
+      });
+      importGroupCache = {};
+      var imported = 0;
+      var skipped = 0;
+      (rows || []).forEach(function (row) {
+        var userName = String(row.userName || '').slice(0, 512);
+        var password = String(row.password || '').slice(0, 1024);
+        if (!userName && !password) return;
+        var key = importDuplicateKey(row.url, userName);
+        if (opts.skipDuplicates && key && seen[key]) {
+          skipped++;
+          return;
+        }
+        var group = resolveImportGroup(row.group);
+        var entry = _db.createEntry(group);
+        // Same write path as addEntry: non-empty values only, protection and
+        // the built-in name mapping handled by setKdbxEntryField.
+        if (row.title) setKdbxEntryField(entry, 'title', String(row.title).slice(0, 512));
+        if (userName) setKdbxEntryField(entry, 'userName', userName);
+        if (password) setKdbxEntryField(entry, 'password', password);
+        if (row.url) setKdbxEntryField(entry, 'url', String(row.url).slice(0, 2048));
+        if (row.notes) setKdbxEntryField(entry, 'notes', String(row.notes).slice(0, 4096));
+        if (row.otp) setKdbxEntryField(entry, 'otp', String(row.otp).slice(0, 2048));
+        if (key) seen[key] = true;
+        imported++;
+      });
+      if (!imported) {
+        return { buffer: null, imported: imported, skipped: skipped };
+      }
+      return _db.save().then(function (buffer) {
+        return { buffer: buffer, imported: imported, skipped: skipped };
+      });
+    });
+  };
+
+  /*
    * Deleting goes through the file's own recycle bin when the feature is on, and
    * removes the entry for good when it is off - the same rule KeePass applies. An
    * entry that is already in the bin has nowhere further to go, so a second delete

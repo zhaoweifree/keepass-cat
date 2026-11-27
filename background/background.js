@@ -23,6 +23,21 @@ import { credentialFrameUrls } from '@/lib/pageUrls.js';
 import { ExtAccess } from '$services/extAccess.js';
 import { startExtBridge } from './extBridge.js';
 
+/*
+ * Save-login capture (the content script's capture.js produces the candidate).
+ * The candidate holds a plaintext password, so it lives encrypted in session
+ * storage under a short TTL and is cleaned up in forgetStuff as well; the
+ * "pending" copy is the one the user explicitly accepted and may survive
+ * longer so an unlock can happen first.
+ */
+var CAPTURE_CANDIDATE_KEY = 'captureCandidate';
+var CAPTURE_PENDING_KEY = 'capture.pending';
+var CAPTURE_CANDIDATE_TTL = 5 * 60 * 1000;
+var CAPTURE_PENDING_TTL = 30 * 60 * 1000;
+// Must match RESUME_TTL_MS in src/lib/resumeState.js: the edit draft and the
+// resumed route expire together.
+var RESUME_DRAFT_TTL = 30 * 60 * 1000;
+
 function Background(protectedMemory, localMemory, settings) {
   console.log('Background worker registered.');
   var extAccess = new ExtAccess();
@@ -245,6 +260,80 @@ function Background(protectedMemory, localMemory, settings) {
       return true; // async response
     }
 
+    /*
+     * Login capture: the content script noticed a submitted username/password
+     * pair. The values are gated here on the setting and stored encrypted in
+     * session storage; success detection and the prompt happen later (see
+     * offerCaptureSave). Never anything on disk, never outside this process.
+     */
+    if (message.m == 'captureSubmit') {
+      settings
+        .getSetSavePromptEnabled()
+        .then(function (enabled) {
+          if (!enabled) return;
+          var tab = sender && sender.tab;
+          if (!tab || typeof tab.id !== 'number') return;
+          var password = typeof message.p === 'string' ? message.p : '';
+          if (!password) return;
+          // Save the form's own URL when the login lives in an iframe; that is
+          // the origin the entry should match later.
+          var url = ((sender.url || tab.url || '').split(/[?#]/))[0];
+          if (!/^https?:/i.test(url)) return;
+          protectedMemory
+            .setData(CAPTURE_CANDIDATE_KEY, {
+              tabId: tab.id,
+              username: typeof message.u === 'string' ? message.u.slice(0, 512) : '',
+              password: password.slice(0, 1024),
+              url: url,
+              at: Date.now(),
+            })
+            .catch(function () {});
+        })
+        .catch(function () {});
+      sendResponse({ ok: true });
+      return;
+    }
+
+    // SPA logins never navigate; the content script's own timer says the login
+    // form disappeared and therefore the sign-in went through.
+    if (message.m == 'captureSuccess') {
+      var successTab = sender && sender.tab;
+      if (successTab && typeof successTab.id === 'number') offerCaptureSave(successTab.id);
+      return;
+    }
+
+    // The user clicked Save on the in-page bar: promote the candidate to the
+    // pending capture the popup reads, then open the popup. If the popup cannot
+    // be opened (gesture rules), the pending capture still waits for the next
+    // popup open and a notification explains where to find it.
+    if (message.m == 'captureOpen') {
+      protectedMemory
+        .getData(CAPTURE_CANDIDATE_KEY)
+        .then(function (cand) {
+          if (!cand || !sender || !sender.tab || cand.tabId !== sender.tab.id) return;
+          return protectedMemory
+            .setData(CAPTURE_PENDING_KEY, {
+              username: cand.username,
+              password: cand.password,
+              url: cand.url,
+              at: Date.now(),
+            })
+            .then(function () {
+              return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY);
+            })
+            .then(openCapturePopup);
+        })
+        .catch(function () {});
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (message.m == 'captureIgnore') {
+      protectedMemory.clearData(CAPTURE_CANDIDATE_KEY).catch(function () {});
+      sendResponse({ ok: true });
+      return;
+    }
+
     if (message.m == 'requestPermission') {
       //better to do the request here on the background, because on some platforms
       //the popup may close prematurely when requesting access
@@ -429,6 +518,128 @@ function Background(protectedMemory, localMemory, settings) {
       .catch(function () {
         return null;
       });
+  }
+
+  /*
+   * Show the save bar in the top frame. Each candidate is offered once: the
+   * flag keeps a later navigation from re-prompting for the same login after
+   * the user dismissed (or simply missed) the bar.
+   */
+  function offerCaptureSave(tabId) {
+    protectedMemory
+      .getData(CAPTURE_CANDIDATE_KEY)
+      .then(function (cand) {
+        if (!cand || cand.tabId !== tabId || cand.offered) return;
+        if (Date.now() - cand.at > CAPTURE_CANDIDATE_TTL) {
+          return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY);
+        }
+        cand.offered = true;
+        return protectedMemory
+          .setData(CAPTURE_CANDIDATE_KEY, cand)
+          .then(function () {
+            return settings.getSetSavePromptEnabled();
+          })
+          .then(function (enabled) {
+            if (!enabled) return;
+            try {
+              chrome.tabs.sendMessage(
+                tabId,
+                {
+                  m: 'showSaveBar',
+                  labels: {
+                    app: i18n.t('Keepass Cat'),
+                    prompt: i18n.t('Save this login to Keepass Cat?'),
+                    save: i18n.t('Save'),
+                    ignore: i18n.t('Ignore'),
+                  },
+                },
+                { frameId: 0 },
+                function () {
+                  void chrome.runtime.lastError; // pages without the content script
+                }
+              );
+            } catch (e) {}
+          });
+      })
+      .catch(function () {});
+  }
+
+  /*
+   * The page just finished loading and this tab has a capture candidate. Give
+   * the fresh content script a moment, then decide whether the login worked:
+   * a login form still standing anywhere on the page (top document or a frame)
+   * means the sign-in almost certainly failed, so stay silent and let the
+   * candidate expire instead of nagging on every failed attempt.
+   */
+  function checkCaptureAfterNavigation(tabId) {
+    protectedMemory
+      .getData(CAPTURE_CANDIDATE_KEY)
+      .then(function (cand) {
+        if (!cand || cand.tabId !== tabId) return;
+        if (Date.now() - cand.at > CAPTURE_CANDIDATE_TTL) {
+          return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY);
+        }
+        setTimeout(function () {
+          captureSuccessProbe(tabId);
+        }, 1500);
+      })
+      .catch(function () {});
+  }
+
+  function captureSuccessProbe(tabId) {
+    Promise.all([topFrameHasLoginFields(tabId), credentialFrameUrls(tabId)])
+      .then(function (results) {
+        if (results[0] || (results[1] && results[1].length)) return;
+        offerCaptureSave(tabId);
+      })
+      .catch(function () {});
+  }
+
+  // credentialFrameUrls only asks non-top frames; the top document needs its
+  // own question, answered by the same field detection the fill paths use.
+  function topFrameHasLoginFields(tabId) {
+    return new Promise(function (resolve) {
+      try {
+        chrome.tabs.sendMessage(
+          tabId,
+          { m: 'hasCredentialFields' },
+          { frameId: 0 },
+          function (response) {
+            if (chrome.runtime.lastError) {
+              resolve(false);
+              return;
+            }
+            resolve(!!(response && response.has));
+          }
+        );
+      } catch (e) {
+        resolve(false);
+      }
+    });
+  }
+
+  function openCapturePopup() {
+    var result = null;
+    try {
+      result = openPopup();
+    } catch (e) {
+      result = null;
+    }
+    if (result && typeof result.catch === 'function') {
+      result.catch(function () {
+        notifyCapturePending();
+      });
+      return;
+    }
+    // No promise came back: either the API is missing (older Firefox) or it
+    // failed without one. The pending capture survives either way.
+    notifyCapturePending();
+  }
+
+  function notifyCapturePending() {
+    // 'clipboard' is the closest enabled-by-default category: a short-lived,
+    // actionable notice rather than a password-expiration event.
+    pushNotification(i18n.t('Login captured. Open Keepass Cat to save it.'), 'clipboard', 8);
   }
 
   // Same cascade as the badge and the shortcut: the highest matching level wins,
@@ -667,7 +878,23 @@ function Background(protectedMemory, localMemory, settings) {
 
   chrome.tabs.onActivated.addListener(updateBadgeForTab);
   chrome.tabs.onUpdated.addListener(function(tabId, changeInfo) {
-    if (changeInfo.status === 'complete') updateBadgeForTab();
+    if (changeInfo.status === 'complete') {
+      updateBadgeForTab();
+      checkCaptureAfterNavigation(tabId);
+    }
+  });
+
+  // A closed tab takes its candidate with it, so another tab's navigation can
+  // never resurrect a prompt for a page that no longer exists.
+  chrome.tabs.onRemoved.addListener(function(tabId) {
+    protectedMemory
+      .getData(CAPTURE_CANDIDATE_KEY)
+      .then(function (cand) {
+        if (cand && cand.tabId === tabId) {
+          return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY);
+        }
+      })
+      .catch(function () {});
   });
 
   chrome.alarms.onAlarm.addListener(function (alarm) {
@@ -692,6 +919,36 @@ function Background(protectedMemory, localMemory, settings) {
     if (forgetInFlight) return;
     forgetInFlight = true;
     console.log('Alarm Handler -- Check if we should clear Cache --', new Date());
+    // The capture candidate holds a plaintext password; expire it with the
+    // same sweep instead of waiting for its next read. The pending capture is
+    // user-accepted, so it lives longer but not forever.
+    protectedMemory
+      .getData(CAPTURE_CANDIDATE_KEY)
+      .then(function (cand) {
+        if (cand && Date.now() - cand.at > CAPTURE_CANDIDATE_TTL) {
+          return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY);
+        }
+      })
+      .catch(function () {});
+    protectedMemory
+      .getData(CAPTURE_PENDING_KEY)
+      .then(function (pending) {
+        if (pending && Date.now() - pending.at > CAPTURE_PENDING_TTL) {
+          return protectedMemory.clearData(CAPTURE_PENDING_KEY);
+        }
+      })
+      .catch(function () {});
+    // The popup's resumed-edit draft holds a typed password in encrypted
+    // session storage; expire it with the same sweep (the popup also checks the
+    // timestamp before ever restoring it).
+    protectedMemory
+      .getData('resume.draft')
+      .then(function (draft) {
+        if (draft && typeof draft.at === 'number' && Date.now() - draft.at > RESUME_DRAFT_TTL) {
+          return protectedMemory.clearData('resume.draft');
+        }
+      })
+      .catch(function () {});
     chrome.storage.local.get('rememberPeriod', function(items) {
       if (items.rememberPeriod === -2) {
         console.log('[forgetStuff] Forever mode, restoring cache from local');
