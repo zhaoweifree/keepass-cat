@@ -41,7 +41,8 @@ English | [中文](README_CN.md)
     - [Storage Backend Architecture](#storage-backend-architecture)
     - [Local file (Chrome only)](#local-file-chrome-only)
   - [🔐 Security Design](#-security-design)
-    - [Encrypted Storage](#encrypted-storage)
+    - [Encrypted Storage (cache obfuscation, not a confidentiality boundary)](#encrypted-storage-cache-obfuscation-not-a-confidentiality-boundary)
+    - [Known Risks and Boundaries](#known-risks-and-boundaries)
     - [Two-Tier Memory System](#two-tier-memory-system)
     - [Forget Timer](#forget-timer)
     - [Security Principles](#security-principles)
@@ -49,6 +50,7 @@ English | [中文](README_CN.md)
   - [🏗️ Tech Stack](#️-tech-stack)
   - [📐 Architecture Overview](#-architecture-overview)
     - [Data Flow](#data-flow)
+  - [🧪 Testing and Verification](#-testing-and-verification)
   - [🙏 Acknowledgements](#-acknowledgements)
 
 ---
@@ -352,19 +354,26 @@ A `.kdbx` file on your computer can be used directly — no upload, no copy insi
 
 ## 🔐 Security Design
 
-### Encrypted Storage
+### Encrypted Storage (cache obfuscation, not a confidentiality boundary)
 
 ```
-┌──────────────┐     AES-CBC      ┌──────────────────┐
-│  plaintext    │  ──────────────→  │  chrome.storage   │
-│  (passwords/  │   256-bit key    │  (encrypted)       │
-│   entries)    │                  │                    │
+┌──────────────┐   AES-CBC-256    ┌──────────────────┐
+│  plaintext    │  ─────────────→  │  chrome.storage   │
+│  (passwords/  │  static IV, key  │  (obfuscated)      │
+│   entries)    │  in same area    │                    │
 └──────────────┘                  └──────────────────┘
 ```
 
-- Encrypted with **AES-CBC 256-bit** in `chrome.storage.session` or `chrome.storage.local`
-- Key generated at runtime via the Web Crypto API, never persisted
-- Custom serialization for binary data (ArrayBuffer → Base64)
+- `ProtectedMemory` wraps cache writes with Web Crypto **AES-CBC-256** in `chrome.storage.session` / `chrome.storage.local`, using a custom serializer for ArrayBuffers.
+- **Important limitation**: the IV is hardcoded and the key is serialized into the same storage area. Anyone who can read the browser profile or extension storage can read the key and decrypt the cache.
+- This layer only keeps cached entries from appearing in plain text in memory dumps or storage scans. It is **not** strong encryption against local attackers or code execution. The real confidentiality boundary is always the `.kdbx` file's master password / keyfile.
+
+### Known Risks and Boundaries
+
+- **WebDAV credentials are stored in plain text** in `storage.local` (on disk), not through the cache obfuscation above. Use an app-specific password and never reuse an important account password. Cookies are not sent with WebDAV requests (`credentials: 'omit'`).
+- Cache obfuscation offers no protection once the browser profile, an extension page or the machine itself is compromised.
+- The local-file backend relies on the File System Access API (Chrome only); use WebDAV on Firefox.
+- External access (MCP) is off by default; pairing codes, scope/TTL and revocation are described in the External Access section.
 
 ### Two-Tier Memory System
 
@@ -478,6 +487,34 @@ Background: autofill message
                     └── Method 2: global scan (fallback)
                         └── iterate all visible inputs, pair and fill
 ```
+
+---
+
+## 🧪 Testing and Verification
+
+Install dependencies (same as CI):
+
+```bash
+npm install --legacy-peer-deps
+npm run test:e2e:install
+```
+
+Build and check:
+
+```bash
+# Use Git Bash / Ubuntu; root scripts use POSIX variable assignments
+npm run build          # Chrome package
+npm run build:ff       # Firefox package
+npm run test:e2e       # ci profile: browser smoke tests against extension/ (needs local Edge/Chromium)
+npm run test:e2e:full  # all tracked scripts in tests/e2e/ plus legacy .temp/e2e/ ones (local pykeepass + fixed D:\temp vault paths required)
+```
+
+CI (`.github/workflows/build.yml`) builds both Chrome and Firefox packages, verifies the outputs exist, then runs `xvfb-run -a npm run test:e2e -- --profile=ci` in the build job. The old `ensure stubs` fallback is gone: a missing build output fails the job instead of producing a fake artifact.
+
+Known noise:
+
+- Build logs warn about duplicate keys in `src/locales/zh-CN.ts` (non-fatal); the Vue 2 compatibility layer is not fully migrated yet.
+- Some scripts in `test:e2e:full` still use Windows-only paths and a machine-local Python interpreter, so only the `ci` profile runs in CI.
 
 ---
 

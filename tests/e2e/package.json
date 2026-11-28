@@ -1,0 +1,1 @@
+{"name":"e2e","private":true,"dependencies":{"keepass-cat":"file:../..","playwright-core":"^1.65.1"}}

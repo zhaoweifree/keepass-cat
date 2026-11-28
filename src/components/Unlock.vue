@@ -1,6 +1,7 @@
 <script>
 import { setIgnoreExpired } from '@/lib/matchLevel.js';
 import { setBadgeText, setBadgeBackgroundColor } from '@/lib/browser.js';
+import { AUTOFILL_REFRESH_THROTTLE_MS } from '@/lib/constants.js';
 import * as resumeState from '@/lib/resumeState.js';
 
 import EntryList from '@/components/EntryList.vue';
@@ -809,7 +810,7 @@ export default defineComponent({
         // Throttle only when this page already has the database in memory. A popup that
         // reopened after a restart has nothing loaded, and skipping the check left the
         // cached list stale until some other action happened to load the database.
-        if (now - last < 30000 && self.keepassService.isDbLoaded()) return; // at most once per 30s
+        if (now - last < AUTOFILL_REFRESH_THROTTLE_MS && self.keepassService.isDbLoaded()) return; // at most once per 30s
         self.keepassService
           .refreshIfChanged()
           .then(function (fresh) {

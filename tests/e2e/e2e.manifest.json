@@ -1,0 +1,20 @@
+{
+  "profiles": {
+    "ci": [
+      "test-contract.cjs",
+      "test-capture-smoke.cjs"
+    ],
+    "full": [
+      "test-contract.cjs",
+      "test-capture-smoke.cjs",
+      "test-group.cjs",
+      "test-saveprompt.cjs",
+      "test-capture-window.cjs",
+      "test-autolock.cjs",
+      "test-round2.cjs",
+      "test-round3.cjs",
+      "test-round4.cjs",
+      "test-manage.cjs"
+    ]
+  }
+}

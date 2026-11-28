@@ -41,7 +41,8 @@
     - [存储后端架构](#存储后端架构)
     - [本地文件（仅 Chrome）](#本地文件仅-chrome)
   - [🔐 安全设计](#-安全设计)
-    - [加密存储](#加密存储)
+    - [加密存储（缓存混淆，不是机密性边界）](#加密存储缓存混淆不是机密性边界)
+    - [已知风险与边界](#已知风险与边界)
     - [双层记忆系统](#双层记忆系统)
     - [遗忘定时器](#遗忘定时器)
     - [安全原则](#安全原则)
@@ -49,6 +50,7 @@
   - [🏗️ 技术栈](#️-技术栈)
   - [📐 架构概览](#-架构概览)
     - [数据流](#数据流)
+  - [🧪 测试与验证](#-测试与验证)
   - [🙏 致谢](#-致谢)
 
 ---
@@ -352,18 +354,25 @@ PasswordFileStoreRegistry (注册中心)
 
 ## 🔐 安全设计
 
-### 加密存储
+### 加密存储（缓存混淆，不是机密性边界）
 
 ```
-┌──────────────┐     AES-CBC      ┌──────────────────┐
-│  明文数据     │  ──────────────→  │  chrome.storage   │
-│  (密码/条目)  │   256-bit key    │  (加密态)          │
-└──────────────┘                  └──────────────────┘
+┌──────────────┐     AES-CBC-256      ┌──────────────────┐
+│  明文数据     │  ─────────────────→  │  chrome.storage   │
+│  (密码/条目)  │   静态 IV + 同区密钥 │  (混淆态)          │
+└──────────────┘                      └──────────────────┘
 ```
 
-- 使用 **AES-CBC 256 位**加密存储在 `chrome.storage.session` 或 `chrome.storage.local`
-- 密钥在运行时通过 Web Crypto API 生成，不落盘
-- 自定义序列化协议处理二进制数据（ArrayBuffer → Base64）
+- `ProtectedMemory` 用 Web Crypto 的 **AES-CBC-256** 包装写入 `chrome.storage.session` / `chrome.storage.local` 的缓存数据，并自定义序列化处理 ArrayBuffer。
+- **重要限制**：IV 是硬编码常量，密钥以序列化形式保存在同一 storage 区域。能读取浏览器配置文件或扩展存储的人，也能读到密钥并解密。
+- 因此这层只用于避免缓存条目在内存转储或存储扫描里明文出现，**不是**抵御本机攻击者或恶意代码的强加密。真正的机密性边界始终是 `.kdbx` 文件的主密码 / 密钥文件。
+
+### 已知风险与边界
+
+- **WebDAV 凭据明文落盘**：WebDAV 服务器的用户名和密码保存在 `storage.local`（磁盘），未使用上面的缓存混淆。请使用应用专用密码，不要复用重要账户口令； Cookie 不会随 WebDAV 请求发送（`credentials: 'omit'`）。
+- 浏览器配置文件、扩展页面或本机已被攻陷时，上述缓存混淆无法提供保护。
+- 本地文件后端依赖 File System Access API，仅 Chrome 可用；Firefox 请使用 WebDAV。
+- 外部访问（MCP）默认关闭；配对码、token 作用域/TTL 与吊销规则见「外部访问」章节。
 
 ### 双层记忆系统
 
@@ -477,6 +486,34 @@ Background: autofill 消息
                     └── 方法2: 全局扫描 (兜底)
                         └── 遍历所有可见 input，配对填充
 ```
+
+---
+
+## 🧪 测试与验证
+
+依赖安装（CI 同款）：
+
+```bash
+npm install --legacy-peer-deps
+npm run test:e2e:install
+```
+
+构建与检查：
+
+```bash
+# 在 Git Bash / Ubuntu 下运行；根 scripts 使用 POSIX 变量赋值
+npm run build        # Chrome 包
+npm run build:ff     # Firefox 包
+npm run test:e2e     # ci profile：加载 extension/ 的浏览器冒烟测试（需要本机 Edge/Chromium）
+npm run test:e2e:full  # tests/e2e/ + .temp/e2e/ 全部历史脚本（本机需 pykeepass、固定 D:\temp 测试库路径）
+```
+
+CI（`.github/workflows/build.yml`）在 build job 里做 Chrome/Firefox 双构建、产物存在性校验，以及 `xvfb-run -a npm run test:e2e -- --profile=ci`。旧的 `ensure stubs` 兜底已移除：构建缺文件会直接失败，不会产出假 artifact。
+
+已知噪声：
+
+- 构建时 `src/locales/zh-CN.ts` 会报重复 key 警告（不影响构建）；Vue 2 兼容层尚未迁移完成。
+- `test:e2e:full` 里的部分历史脚本含 Windows 绝对路径与本机 Python 路径，不能直接在 CI 上跑；CI 只跑 `ci` profile。
 
 ---
 

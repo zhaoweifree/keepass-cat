@@ -23,6 +23,9 @@
     "pack": "node scripts/package.mjs",
     "pack:watch": "node scripts/package.mjs --watch",
     "format": "eslint --fix --ext .ts,.js,.vue,.html src/ scripts/ services/ background/",
+    "test:e2e": "node scripts/e2e-runner.mjs",
+    "test:e2e:install": "npm install --prefix tests/e2e --no-audit --no-fund",
+    "test:e2e:full": "node scripts/e2e-runner.mjs --profile=full",
     "pack:zip": "rm -f extension.zip && zip -r extension.zip extension/*"
   },
   "dependencies": {

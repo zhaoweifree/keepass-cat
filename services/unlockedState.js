@@ -8,6 +8,7 @@ import { Otp } from '@/lib/otp.js';
 import { ref } from 'vue';
 import { i18n } from '@/services/i18n';
 import { clipboardDurationLabel } from '@/lib/clipboardDuration';
+import { OTP_COPY_DEDUPE_MS } from '@/lib/constants.js';
 
 const chromePromise = ChromePromiseApi();
 
@@ -198,7 +199,6 @@ function UnlockedState(keepassReference, settings, notifications) {
   // same OTP again: two clipboard writes and two notifications. Remember the last
   // copied code in storage (the popup closes between passes, so in-memory state is
   // useless) and skip a repeat of the same code inside this window.
-  const OTP_COPY_DEDUPE_MS = 30000;
   const OTP_COPY_KEY = 'lastOtpCopy';
 
   function fillTotpAtCursor(code) {

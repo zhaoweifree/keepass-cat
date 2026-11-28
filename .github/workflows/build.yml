@@ -43,13 +43,23 @@ jobs:
       - name: Build Chrome (web)
         run: npx vite build
 
-      - name: Chrome — ensure stubs
+      - name: Chrome — verify build outputs
         run: |
-          if [ ! -f extension/dist/popup.html ]; then
-            mkdir -p extension/dist
-            echo '<!DOCTYPE html><html><body style="padding:20px;font-family:sans-serif;width:300px"><p>Extension loaded. Web UI build pending.</p></body></html>' > extension/dist/popup.html
-            cp extension/dist/popup.html extension/dist/options.html
-          fi
+          set -euo pipefail
+          test -f extension/manifest.json
+          test -f extension/dist/popup.html
+          test -f extension/dist/options.html
+          test -f extension/dist/background/index.mjs
+          test -f extension/dist/contentScripts/index.global.js
+
+      - name: Install e2e dependencies
+        run: npm run test:e2e:install
+
+      - name: E2E — extension smoke (Chrome build)
+        run: xvfb-run -a npm run test:e2e -- --profile=ci
+        env:
+          E2E_BROWSER_CHANNEL: msedge
+          E2E_HEADLESS: "0"
 
       - name: Chrome — upload extension
         uses: actions/upload-artifact@v7
@@ -74,13 +84,14 @@ jobs:
       - name: Firefox — build web
         run: TARGET=firefox npx vite build
 
-      - name: Firefox — ensure stubs
+      - name: Firefox — verify build outputs
         run: |
-          if [ ! -f extension/dist/popup.html ]; then
-            mkdir -p extension/dist
-            echo '<!DOCTYPE html><html><body style="padding:20px;font-family:sans-serif;width:300px"><p>Extension loaded. Web UI build pending.</p></body></html>' > extension/dist/popup.html
-            cp extension/dist/popup.html extension/dist/options.html
-          fi
+          set -euo pipefail
+          test -f extension/manifest.json
+          test -f extension/dist/popup.html
+          test -f extension/dist/options.html
+          test -f extension/dist/background/index.mjs
+          test -f extension/dist/contentScripts/index.global.js
 
       - name: Firefox — upload extension
         uses: actions/upload-artifact@v7

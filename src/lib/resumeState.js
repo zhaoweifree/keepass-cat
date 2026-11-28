@@ -16,8 +16,11 @@
  * was resumed, apply the draft" hand-off is a plain in-memory flag.
  */
 
+// Single source of truth shared with the background's draft sweep: see constants.js.
+import { RESUME_TTL_MS } from '@/lib/constants.js';
+export { RESUME_TTL_MS };
+
 const KEY = 'popup.resume';
-export const RESUME_TTL_MS = 30 * 60 * 1000;
 
 // chrome.storage.session exists on Chrome MV3 and is required by this
 // extension's secure cache anyway; if it is missing the feature is a no-op.

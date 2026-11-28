@@ -10,12 +10,16 @@
 import { ProtectedMemory } from '$services/protectedMemory';
 import { Settings } from '$services/settings.js';
 import { i18n } from '@/services/i18n';
+import { openPopup } from '@/lib/browser.js';
 import {
-  openPopup,
-  setBadgeText,
-  setBadgeBackgroundColor,
-  setIcon,
-} from '@/lib/browser.js';
+  BADGE_INITIAL_PAINT_DELAY_MS,
+  NOTIFICATION_DEFAULT_TTL_MS,
+  OTP_COPY_DEDUPE_MS,
+  PENDING_FILL_TTL_MS,
+} from '@/lib/constants.js';
+import { CAPTURE_QUEUE_KEY, createCaptureQueue } from './captureQueue.js';
+import { createBadge } from './badge.js';
+import { createForgetStuff } from './forgetStuff.js';
 import { matchLevel } from '@/lib/matchLevel.js';
 import { setIgnoreExpired } from '@/lib/matchLevel.js';
 import { Otp } from '@/lib/otp.js';
@@ -23,29 +27,14 @@ import { credentialFrameUrls } from '@/lib/pageUrls.js';
 import { ExtAccess } from '$services/extAccess.js';
 import { startExtBridge } from './extBridge.js';
 
-/*
- * Save-login capture (the content script's capture.js produces the candidate).
- *
- * Two records, both encrypted in session storage and never on disk:
- * - `captureCandidate`: the submitted pair of one tab, held only until the
- *   background can tell whether the login succeeded (navigation probe or the
- *   SPA form-disappearance report). A failed login never gets further.
- * - `capture.queue`: logins the user has not yet handled. Every confirmed
- *   login is *appended* (several websites stack up); the same URL+username
- *   only refreshes its own entry. The queue length is the badge count on the
- *   extension icon, and the popup lists each item with Save / Cancel.
- */
-var CAPTURE_CANDIDATE_KEY = 'captureCandidate';
-var CAPTURE_QUEUE_KEY = 'capture.queue';
-var CAPTURE_CANDIDATE_TTL = 5 * 60 * 1000;
-var CAPTURE_QUEUE_TTL = 30 * 60 * 1000;
-// Must match RESUME_TTL_MS in src/lib/resumeState.js: the edit draft and the
-// resumed route expire together.
-var RESUME_DRAFT_TTL = 30 * 60 * 1000;
-
 function Background(protectedMemory, localMemory, settings) {
   console.log('Background worker registered.');
   var extAccess = new ExtAccess();
+  // Assigned below, after the shared helpers exist. Listeners registered here
+  // fire later, so their callbacks can use the modules safely.
+  var captureQueue = null;
+  var badge = null;
+  var forgetStuffApi = null;
 
   // The matching rule reads its switch once at startup and follows later changes,
   // so the badge, the in-page icon, autofill and the shortcut all agree on whether
@@ -54,7 +43,7 @@ function Background(protectedMemory, localMemory, settings) {
   chrome.storage.onChanged.addListener(function (changes, area) {
     if (area === 'local' && changes.ignoreExpired) {
       setIgnoreExpired(changes.ignoreExpired.newValue);
-      updateBadgeForTab();
+      badge.update();
     }
     /*
      * The session entry mirror and the capture queue are the two facts the
@@ -64,11 +53,10 @@ function Background(protectedMemory, localMemory, settings) {
      * also what keeps the state correct through a page refresh.
      */
     if (area === 'session' && (changes['secureCache.entries'] || changes[CAPTURE_QUEUE_KEY])) {
-      updateBadgeForTab();
+      badge.update();
     }
   });
   chrome.runtime.onInstalled.addListener(settings.upgrade);
-  chrome.runtime.onStartup.addListener(forgetStuff);
 
   //keep saved state for the popup for as long as we are alive (not long):
   chrome.runtime.onConnect.addListener(function (port) {
@@ -79,13 +67,13 @@ function Background(protectedMemory, localMemory, settings) {
         case 'clear':
           var cleared = (msg.storageType === 'local' ? localMemory : protectedMemory).clearData(msg.key);
           if (msg.key === 'secureCache.entries' && msg.storageType !== 'local') {
-            Promise.resolve(cleared).then(updateBadgeForTab).catch(function () {});
+            Promise.resolve(cleared).then(function () { badge.update(); }).catch(function () {});
           }
           break;
         case 'save':
           var saved = (msg.storageType === 'local' ? localMemory : protectedMemory).setData(msg.key, msg.value);
           if (msg.key === 'secureCache.entries' && msg.storageType !== 'local') {
-            Promise.resolve(saved).then(updateBadgeForTab).catch(function () {});
+            Promise.resolve(saved).then(function () { badge.update(); }).catch(function () {});
           }
           break;
         case 'get':
@@ -109,7 +97,7 @@ function Background(protectedMemory, localMemory, settings) {
           });
           break;
         case 'forgetStuff':
-          forgetStuff();
+          forgetStuffApi.forgetStuff();
           break;
         default:
           throw new Error('unrecognized action ' + msg.action);
@@ -184,7 +172,7 @@ function Background(protectedMemory, localMemory, settings) {
             chrome.storage.local.get('lastOtpCopy', function (items) {
               var last = items.lastOtpCopy;
               var now = Date.now();
-              if (last && last.code === code && now - last.at < 30000) return;
+              if (last && last.code === code && now - last.at < OTP_COPY_DEDUPE_MS) return;
               chrome.storage.local.set({ lastOtpCopy: { code: code, at: now } });
 
               chrome.tabs.sendMessage(tabId, { m: 'copyToClipboard', code: code, label: 'OTP' });
@@ -206,7 +194,7 @@ function Background(protectedMemory, localMemory, settings) {
   }
 
   function showSystemNotification(text, expireSeconds) {
-    const expire = typeof expireSeconds !== 'undefined' ? expireSeconds * 1000 : 60000;
+    const expire = typeof expireSeconds !== 'undefined' ? expireSeconds * 1000 : NOTIFICATION_DEFAULT_TTL_MS;
     // Firefox rejects a null notification id (Chrome tolerates it), so always
     // pass a real one.
     const notificationId =
@@ -294,137 +282,33 @@ function Background(protectedMemory, localMemory, settings) {
     }
 
     /*
-     * Login capture: the content script noticed a submitted username/password
-     * pair. The values are gated here on the setting and stored encrypted in
-     * session storage, then the standalone save window opens right away. The
-     * old flow waited for a "successful login" detection (navigation without a
-     * form / SPA form gone), which made the prompt feel slow and missed logins
-     * whose form stayed in the DOM.
+     * Login capture. The queue module owns the encrypted records, the prompt
+     * window and all five message names; this is only the router.
      */
     if (message.m == 'captureSubmit') {
-      settings
-        .getSetSavePromptEnabled()
-        .then(function (enabled) {
-          if (!enabled) return;
-          var tab = sender && sender.tab;
-          if (!tab || typeof tab.id !== 'number') return;
-          var password = typeof message.p === 'string' ? message.p : '';
-          if (!password) return;
-          // Save the form's own URL when the login lives in an iframe; that is
-          // the origin the entry should match later.
-          var url = ((sender.url || tab.url || '').split(/[?#]/))[0];
-          if (!/^https?:/i.test(url)) return;
-          var candidate = {
-            tabId: tab.id,
-            username: typeof message.u === 'string' ? message.u.slice(0, 512) : '',
-            password: password.slice(0, 1024),
-            url: url,
-            at: Date.now(),
-          };
-          protectedMemory
-            .setData(CAPTURE_CANDIDATE_KEY, candidate)
-            .then(function () {
-              return promptCaptureNow(tab.id, candidate);
-            })
-            .catch(function () {});
-        })
-        .catch(function () {});
+      captureQueue.submit(message, sender);
       sendResponse({ ok: true });
       return;
     }
-
-    // The user clicked Confirm on the in-page dialog. The edited values replace
-    // the captured ones and the item is marked confirmed; opening the popup
-    // then writes it into the database right away (the kdbx write path lives
-    // in the popup). When the popup cannot be opened (gesture rules), the item
-    // stays confirmed in the queue: the next popup open saves it automatically,
-    // with the orange badge pointing at it.
     if (message.m == 'captureConfirm') {
-      var confirmId = message && message.id;
-      captureQueueFresh()
-        .then(function (queue) {
-          var next = queue.map(function (item) {
-            if (item.id !== confirmId) return item;
-            // The group the user chose in the dialog: an existing group's UUID,
-            // or a slash path of groups to create (empty = the default group).
-            var groupUuid = typeof message.groupUuid === 'string' ? message.groupUuid : '';
-            var groupPath = typeof message.groupPath === 'string' ? message.groupPath : '';
-            return {
-              id: item.id,
-              url: typeof message.url === 'string' ? message.url.slice(0, 2048) : item.url,
-              username:
-                typeof message.username === 'string' ? message.username.slice(0, 512) : item.username,
-              password:
-                typeof message.password === 'string' ? message.password.slice(0, 1024) : item.password,
-              groupUuid: groupUuid,
-              groupPath: groupPath,
-              confirmed: true,
-              at: Date.now(),
-            };
-          });
-          return protectedMemory.setData(CAPTURE_QUEUE_KEY, next);
-        })
-        .then(openCapturePopup)
-        .catch(function () {});
+      captureQueue.confirm(message);
       sendResponse({ ok: true });
       return;
     }
-
-    // Cancel on the in-page dialog: the item is dropped for good.
     if (message.m == 'captureCancel') {
-      var cancelId = message && message.id;
-      captureQueueFresh()
-        .then(function (queue) {
-          var next = queue.filter(function (item) {
-            return item.id !== cancelId;
-          });
-          return protectedMemory.setData(CAPTURE_QUEUE_KEY, next).then(function () {
-            updateBadgeForTab();
-          });
-        })
-        .catch(function () {});
+      captureQueue.cancel(message);
       sendResponse({ ok: true });
       return;
     }
-
-    // The popup/save window handles an item (saves or cancels it): one writer
-    // for the queue keeps the stored list and the badge count from drifting
-    // apart.
     if (message.m == 'captureRemove') {
-      var removeId = message && message.id;
-      captureQueueFresh()
-        .then(function (queue) {
-          var next = queue.filter(function (item) {
-            return item.id !== removeId;
-          });
-          return protectedMemory.setData(CAPTURE_QUEUE_KEY, next).then(function () {
-            updateBadgeForTab();
-          });
-        })
-        .catch(function () {});
+      captureQueue.remove(message);
       sendResponse({ ok: true });
       return;
     }
-
-    /*
-     * The standalone save window asks for its queue item directly. The window
-     * is a fresh extension page whose cache port may not be ready at first
-     * paint, and this path has no such dependency.
-     */
     if (message.m == 'captureGetItem') {
-      var wantId = message && message.id;
-      protectedMemory
-        .getData(CAPTURE_QUEUE_KEY)
-        .then(function (queue) {
-          var list = Array.isArray(queue) ? queue : [];
-          var hit = list.filter(function (item) {
-            return item && item.id === wantId;
-          })[0] || null;
-          sendResponse({ item: hit });
-        })
-        .catch(function () {
-          sendResponse({ item: null });
-        });
+      captureQueue.getItem(message).then(function (result) {
+        sendResponse(result);
+      });
       return true; // async response
     }
 
@@ -440,7 +324,7 @@ function Background(protectedMemory, localMemory, settings) {
         .getData('pendingFill')
         .then(function (pending) {
           return protectedMemory.clearData('pendingFill').then(function () {
-            if (!pending || !pending.entryId || Date.now() - pending.at > 90000) {
+            if (!pending || !pending.entryId || Date.now() - pending.at > PENDING_FILL_TTL_MS) {
               sendResponse({ pending: null });
               return;
             }
@@ -547,8 +431,8 @@ function Background(protectedMemory, localMemory, settings) {
     // (the generic sweep reads the queue and the entry mirror, so it lands on
     // the padlock, the count, or the match badge — whichever is right).
     if (message.m == 'refreshBadge') {
-      lockBadgeOnAllTabs();
-      updateBadgeForTab();
+      badge.lockOnAllTabs();
+      badge.update();
       sendResponse({ ok: true });
       return;
     }
@@ -813,6 +697,39 @@ function Background(protectedMemory, localMemory, settings) {
     }
   }
 
+  // Extracted subsystems. Function declarations below are hoisted, so the
+  // callbacks they receive are available even though they appear later.
+  captureQueue = createCaptureQueue({
+    protectedMemory: protectedMemory,
+    settings: settings,
+    openPopup: openPopup,
+    pushNotification: pushNotification,
+    decrypt: decryptProtectedField,
+    updateBadge: function () {
+      badge.update();
+    },
+    i18n: i18n,
+  });
+  badge = createBadge({
+    captureQueueFresh: captureQueue.fresh,
+    unlockedEntries: unlockedEntries,
+    entriesForPage: entriesForPage,
+    pageUrlsForTab: pageUrlsForTab,
+  });
+  forgetStuffApi = createForgetStuff({
+    protectedMemory: protectedMemory,
+    localMemory: localMemory,
+    settings: settings,
+    captureQueue: captureQueue,
+    lockBadgeOnAllTabs: badge.lockOnAllTabs,
+    pushNotification: pushNotification,
+    updateBadge: badge.update,
+    isUnlockAgentCreated: function () {
+      return unlockAgentCreated;
+    },
+    i18n: i18n,
+  });
+
   //listen for "autofill" message:
   chrome.runtime.onMessage.addListener(handleMessage);
 
@@ -853,192 +770,6 @@ function Background(protectedMemory, localMemory, settings) {
       .catch(function () {
         return null;
       });
-  }
-
-  /*
-   * The stored queue without expired items; when something did expire it is
-   * written back and the badge is refreshed, so a silently dropped item never
-   * leaves a stale count on the icon.
-   */
-  function captureQueueFresh() {
-    return protectedMemory
-      .getData(CAPTURE_QUEUE_KEY)
-      .then(function (queue) {
-        var list = Array.isArray(queue) ? queue : [];
-        var fresh = list.filter(function (item) {
-          return item && typeof item.at === 'number' && Date.now() - item.at < CAPTURE_QUEUE_TTL;
-        });
-        if (fresh.length !== list.length) {
-          return protectedMemory.setData(CAPTURE_QUEUE_KEY, fresh).then(function () {
-            updateBadgeForTab();
-            return fresh;
-          });
-        }
-        return fresh;
-      })
-      .catch(function () {
-        return [];
-      });
-  }
-
-  /*
-   * Decides what to do with a just-submitted login and (unless it is already
-   * saved verbatim) opens the standalone save window right away.
-   *
-   * The decision uses the decrypted entry mirror the service keeps for page
-   * matching. With no mirror (nothing unlocked since the browser started) the
-   * window itself makes the same decision after unlocking.
-   */
-  function promptCaptureNow(tabId, cand) {
-    return captureEntriesSnapshot()
-      .then(function (entries) {
-        var targetUrl = normalizeCaptureUrl(cand.url);
-        var targetUser = String(cand.username || '').trim();
-        var sameAccount = null;
-        if (entries) {
-          for (var i = 0; i < entries.length; i++) {
-            var e = entries[i];
-            if (normalizeCaptureUrl(e.url) !== targetUrl) continue;
-            if (String(e.userName || '').trim() !== targetUser) continue;
-            if (decryptProtectedField(e, 'password') === cand.password) {
-              // Identical URL + username + password: nothing to save and no
-              // reason to interrupt the user (the transient candidate is
-              // dropped too).
-              return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY).then(function () {
-                return 'duplicate';
-              });
-            }
-            if (!sameAccount) sameAccount = e;
-          }
-        }
-        return captureQueueFresh().then(function (queue) {
-          /*
-           * The queue holds one item per URL+username. Older writes already
-           * replaced same-account items, but entries written by earlier
-           * versions (or lost refreshes) could still stack up — so the whole
-           * queue is de-duplicated here, not just the target account: keep the
-           * newest item of every URL+username group.
-           */
-          var kept = [];
-          var seenAccounts = {};
-          queue
-            .slice()
-            .sort(function (a, b) {
-              return (a && a.at ? a.at : 0) - (b && b.at ? b.at : 0);
-            })
-            .forEach(function (item) {
-              if (!item || !item.at) return;
-              var key =
-                normalizeCaptureUrl(item.url) + '\u0000' + String(item.username || '').trim();
-              if (seenAccounts[key]) return;
-              seenAccounts[key] = true;
-              kept.push(item);
-            });
-          var item = {
-            id: 'cap-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8),
-            url: cand.url,
-            username: cand.username,
-            password: cand.password,
-            at: Date.now(),
-            mode: sameAccount ? 'update' : 'save',
-            entryId: (sameAccount && sameAccount.id) || '',
-          };
-          var itemKey = targetUrl + '\u0000' + targetUser;
-          kept = kept.filter(function (pending) {
-            return (
-              normalizeCaptureUrl(pending.url) + '\u0000' + String(pending.username || '').trim()
-            ) !== itemKey;
-          });
-          kept.push(item);
-          return protectedMemory.setData(CAPTURE_QUEUE_KEY, kept).then(function () {
-            updateBadgeForTab();
-            return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY).then(function () {
-              openCaptureWindow(item.id);
-              return 'prompted';
-            });
-          });
-        });
-      })
-      .catch(function () {});
-  }
-
-  /* The decrypted entry mirror used for page matching, or null when the
-   * service has not mirrored any entries yet (e.g. still locked). */
-  function captureEntriesSnapshot() {
-    return protectedMemory
-      .getData('secureCache.entries')
-      .then(function (entries) {
-        if (typeof entries === 'string') entries = protectedMemory.deserialize(entries);
-        return Array.isArray(entries) ? entries : null;
-      })
-      .catch(function () {
-        return null;
-      });
-  }
-
-  /* Same URL normalisation as keepassService.findMatchingEntry. */
-  function normalizeCaptureUrl(value) {
-    var raw = String(value == null ? '' : value).trim();
-    if (!raw) return '';
-    try {
-      var parsed = new URL(raw);
-      return (parsed.protocol + '//' + parsed.host + parsed.pathname.replace(/\/+$/, '')).toLowerCase();
-    } catch (e) {
-      return raw.toLowerCase().replace(/\/+$/, '');
-    }
-  }
-
-  /*
-   * The standalone save window: a real extension popup window (not an overlay
-   * injected into the page), so the page the user is on is never touched.
-   */
-  function openCaptureWindow(itemId) {
-    try {
-      chrome.windows.create(
-        {
-          url: chrome.runtime.getURL('dist/popup.html?captureSave=' + encodeURIComponent(itemId)),
-          type: 'popup',
-          width: 420,
-          // The window fits its content right after first paint (the page
-          // resizes itself), so this is only the loading-state placeholder.
-          height: 300,
-          focused: true,
-        },
-        function () {
-          void chrome.runtime.lastError;
-        }
-      );
-    } catch (e) {}
-  }
-  /*
-   * Best-effort popup open for a confirmed login. In Chrome the click on the
-   * page dialog's Confirm button may not count as a user gesture here, so the
-   * open can be refused; the confirmed item then waits in the queue (orange
-   * badge) and the next popup open writes it automatically. A short
-   * notification says where it went either way.
-   */
-  function openCapturePopup() {
-    var result = null;
-    try {
-      result = openPopup();
-    } catch (e) {
-      result = null;
-    }
-    if (result && typeof result.catch === 'function') {
-      result
-        .then(function () {})
-        .catch(function () {
-          notifyCapturePending();
-        });
-      return;
-    }
-    if (result === undefined) notifyCapturePending();
-  }
-
-  function notifyCapturePending() {
-    // 'clipboard' is the closest enabled-by-default category: a short-lived,
-    // actionable notice rather than a password-expiration event.
-    pushNotification(i18n.t('Login confirmed. Open Keepass Cat to store it.'), 'clipboard', 8);
   }
 
   // Same cascade as the badge and the shortcut: the highest matching level wins,
@@ -1130,488 +861,24 @@ function Background(protectedMemory, localMemory, settings) {
     periodInMinutes: 1,
   });
 
-  // Trigger immediately on service worker wake-up
-  forgetStuff();
-  // Deferred through a closure on purpose: updateBadgeForTab is assigned further
-  // down as `var ... = function`, so passing the identifier here (as this used
-  // to) handed setTimeout `undefined` and the first badge paint never happened
-  // until a tab switch.
+  // Trigger immediately on service worker wake-up.
+  forgetStuffApi.forgetStuff();
+  // Brief delay for storage to be ready before the first badge paint.
   setTimeout(function () {
-    updateBadgeForTab();
-  }, 200); // brief delay for storage to be ready
-
-  /*
-   * Toolbar icon and badge.
-   *
-   * Chrome clears a TAB-SCOPED icon and badge whenever that tab navigates, so
-   * drawing the locked state or the pending-save count per tab made a page
-   * refresh blank both of them until some later event repainted them — the
-   * user saw the lock flip to the plain logo and the count disappear. The two
-   * facts the user actually watches belong to the extension as a whole, so they
-   * are drawn on the GLOBAL icon/badge, which navigation cannot touch:
-   *
-   *   global icon   locked -> padlock | unlocked -> normal logo
-   *   global badge  queue  -> orange count | otherwise -> empty
-   *
-   * Only the per-site match count stays tab-scoped: it is per-tab by nature
-   * and is repainted on activation/navigation like before.
-   */
-  var baseIcon = null;
-  var lockedIconCache = {};
-
-  function defaultIconPath() {
-    var manifest = chrome.runtime.getManifest();
-    var action = manifest.action || manifest.browser_action || {};
-    return action.default_icon || 'assets/38x38.png';
-  }
-
-  function makeCanvas(width, height) {
-    if (typeof OffscreenCanvas === 'function') return new OffscreenCanvas(width, height);
-    var canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    return canvas;
-  }
-
-  function loadBaseIcon() {
-    if (baseIcon) return Promise.resolve(baseIcon);
-    return fetch(chrome.runtime.getURL('assets/38x38.png'))
-      .then(function (res) {
-        return res.blob();
-      })
-      .then(function (blob) {
-        return createImageBitmap(blob);
-      })
-      .then(function (bitmap) {
-        baseIcon = bitmap;
-        return bitmap;
-      })
-      .catch(function () {
-        return null;
-      });
-  }
-
-  function roundRectPath(ctx, x, y, w, h, r) {
-    ctx.beginPath();
-    ctx.moveTo(x + r, y);
-    ctx.arcTo(x + w, y, x + w, y + h, r);
-    ctx.arcTo(x + w, y + h, x, y + h, r);
-    ctx.arcTo(x, y + h, x, y, r);
-    ctx.arcTo(x, y, x + w, y, r);
-    ctx.closePath();
-  }
-
-  // Padlock inside the plate: body at the bottom, shackle arc on top.
-  function strokeLock(ctx, plateX, plateY, plateSize, color) {
-    var w = plateSize * 0.56;
-    var h = plateSize * 0.42;
-    var x = plateX + (plateSize - w) / 2;
-    var y = plateY + plateSize - h - plateSize * 0.16;
-    var r = Math.max(1.5, plateSize * 0.09);
-    var shackleR = w * 0.32;
-    var shackleStroke = Math.max(1.5, plateSize * 0.1);
-
-    ctx.strokeStyle = color;
-    ctx.lineCap = 'round';
-    ctx.lineWidth = shackleStroke;
-    ctx.beginPath();
-    ctx.arc(x + w / 2, y, shackleR, Math.PI, 0);
-    ctx.stroke();
-
-    ctx.fillStyle = color;
-    roundRectPath(ctx, x, y - shackleStroke / 2, w, h + shackleStroke / 2, r);
-    ctx.fill();
-  }
-
-  function lockedIconData(size) {
-    if (lockedIconCache[size]) return Promise.resolve(lockedIconCache[size]);
-    return loadBaseIcon().then(function (bitmap) {
-      var canvas = makeCanvas(size, size);
-      var ctx = canvas.getContext('2d');
-      ctx.clearRect(0, 0, size, size);
-      if (bitmap) ctx.drawImage(bitmap, 0, 0, size, size);
-
-      // Bottom-right plate: a small white square with a dark padlock, offset so
-      // the logo underneath still reads.
-      var inset = Math.round(size * 0.04);
-      var plate = Math.round(size * 0.66);
-      var px = size - plate - inset;
-      var py = size - plate - inset;
-
-      ctx.fillStyle = 'rgba(255,255,255,0.96)';
-      roundRectPath(ctx, px, py, plate, plate, Math.max(2, plate * 0.28));
-      ctx.fill();
-
-      // A thin border keeps the plate from melting into a white toolbar.
-      ctx.strokeStyle = 'rgba(0,0,0,0.18)';
-      ctx.lineWidth = Math.max(1, size * 0.03);
-      ctx.stroke();
-
-      strokeLock(ctx, px, py, plate, '#3d4a5b');
-
-      var data = ctx.getImageData(0, 0, size, size);
-      lockedIconCache[size] = data;
-      return data;
-    });
-  }
-
-  function applyLockedIconGlobal() {
-    Promise.all([lockedIconData(16), lockedIconData(32)])
-      .then(function (images) {
-        setIcon({ imageData: { 16: images[0], 32: images[1] } });
-      })
-      .catch(function () {});
-  }
-
-  function applyNormalIconGlobal() {
-    setIcon({ path: defaultIconPath() });
-  }
-
-  // The badge answers one question at a glance: can this tab be filled, and with
-  // how many entries. A locked vault is a padlock on the icon - it is the state
-  // the user has to act on, so it must not look like "no matches" (an empty badge).
-  // Unhandled captured logins outrank everything: the orange count says "there
-  // are N passwords waiting to be saved", and stays on every tab until handled.
-  //
-  // The global icon/badge is the refresh-safe channel; the tab-scoped badge only
-  // ever carries the per-site match count (and is cleared whenever the global
-  // state must show instead).
-  var updateBadgeForTab = function() {
-    chrome.tabs.query({active: true, currentWindow: true}, function(tabs) {
-      var tab = tabs && tabs[0];
-      var tabId = tab && typeof tab.id === 'number' ? tab.id : null;
-      var isHttp = !!(tab && tab.url && tab.url.startsWith('http'));
-      captureQueueFresh().then(function (queue) {
-        if (queue.length > 0) {
-          applyNormalIconGlobal();
-          setBadgeText({ text: String(queue.length) });
-          setBadgeBackgroundColor({ color: '#f0a500' });
-          if (isHttp) setBadgeText({ text: '', tabId: tabId });
-          return;
-        }
-        // The popup ranks against the tab plus its credential-bearing frames, so the
-        // badge has to use the same list or the two disagree (a login form inside an
-        // iframe used to show a match in the popup with a blank badge).
-        return Promise.all([
-          unlockedEntries(),
-          isHttp ? pageUrlsForTab(tab) : Promise.resolve([]),
-        ]).then(function(results) {
-          var entries = results[0];
-          if (!entries) {
-            applyLockedIconGlobal();
-            setBadgeText({ text: '' });
-            if (isHttp) setBadgeText({ text: '', tabId: tabId });
-            return;
-          }
-          applyNormalIconGlobal();
-          setBadgeText({ text: '' });
-          if (!isHttp) return;
-          var pageUrls = results[1] || [tab.url];
-          var count = entriesForPage(entries, pageUrls).length;
-          if (count > 0) {
-            // No text colour: Chrome picks the one with the better contrast against
-            // the blue, which is what it did before this badge work existed.
-            setBadgeText({ text: String(count), tabId: tabId });
-            setBadgeBackgroundColor({ color: '#4688F1', tabId: tabId });
-          } else {
-            setBadgeText({ text: '', tabId: tabId });
-          }
-        });
-      }).catch(function() {});
-    });
-  };
-
-  function lockBadgeOnTab(tabId) {
-    // Still used by the lock sweep on any tab whose badge must be cleared.
-    setBadgeText({ text: '', tabId: tabId });
-    applyLockedIconGlobal();
-  }
-
-  // Locking affects every tab at once, so repaint the global state directly
-  // instead of waiting for each tab to be activated, and clear the per-tab match
-  // badges everywhere (they would otherwise override the global state on their
-  // tabs). Pending captures still win: the orange count must survive the lock —
-  // it is the only visible hint that something waits to be saved.
-  function lockBadgeOnAllTabs() {
-    captureQueueFresh()
-      .then(function (queue) {
-        var pending = queue.length;
-        if (pending > 0) {
-          applyNormalIconGlobal();
-          setBadgeText({ text: String(pending) });
-          setBadgeBackgroundColor({ color: '#f0a500' });
-        } else {
-          applyLockedIconGlobal();
-          setBadgeText({ text: '' });
-        }
-        chrome.tabs.query({}, function (tabs) {
-          (tabs || []).forEach(function (tab) {
-            if (tab.url && tab.url.startsWith('http')) {
-              setBadgeText({ text: '', tabId: tab.id });
-            }
-          });
-        });
-      })
-      .catch(function () {});
-  }
-
-  chrome.tabs.onActivated.addListener(updateBadgeForTab);
-  chrome.tabs.onUpdated.addListener(function(tabId, changeInfo) {
-    if (changeInfo.status === 'complete') {
-      updateBadgeForTab();
-    }
-  });
+    badge.update();
+  }, BADGE_INITIAL_PAINT_DELAY_MS);
 
   // A closed tab takes its candidate with it, so another tab's navigation can
   // never resurrect a prompt for a page that no longer exists.
-  chrome.tabs.onRemoved.addListener(function(tabId) {
-    protectedMemory
-      .getData(CAPTURE_CANDIDATE_KEY)
-      .then(function (cand) {
-        if (cand && cand.tabId === tabId) {
-          return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY);
-        }
-      })
-      .catch(function () {});
+  chrome.tabs.onRemoved.addListener(function (tabId) {
+    captureQueue.onTabRemoved(tabId);
   });
-
-  chrome.alarms.onAlarm.addListener(function (alarm) {
-    // 'clearClipboard' is the one-shot alarm scheduled with each clipboard copy;
-    // it runs the same sweep so the expiry is applied at the moment the user
-    // chose instead of at the next two-minute tick.
-    if (alarm.name == 'forgetStuff' || alarm.name == 'clearClipboard') {
-        forgetStuff();
-        updateBadgeForTab();
-        return;
-    }
-  });
-
-  // forgetStuff has four triggers (the top-level call on service-worker start, the
-  // alarm, onStartup and a port message) and they overlap: waking the worker for
-  // the alarm also runs the top-level call. Without this guard each concurrent run
-  // re-read the same expired key before clearForgetTimes had landed, so one expiry
-  // fired one "Clipboard cleared" notification per run.
-  var forgetInFlight = false;
-
-  function forgetStuff() {
-    if (forgetInFlight) return;
-    forgetInFlight = true;
-    console.log('Alarm Handler -- Check if we should clear Cache --', new Date());
-    // The capture candidate holds a plaintext password; expire it with the
-    // same sweep instead of waiting for its next read.
-    protectedMemory
-      .getData(CAPTURE_CANDIDATE_KEY)
-      .then(function (cand) {
-        if (cand && Date.now() - cand.at > CAPTURE_CANDIDATE_TTL) {
-          return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY);
-        }
-      })
-      .catch(function () {});
-    // The capture queue holds plaintext passwords waiting for the user's
-    // decision; expired items drop out here (and in captureQueueFresh, which
-    // also refreshes the badge count when it does the pruning).
-    captureQueueFresh().catch(function () {});
-    // The popup's resumed-edit draft holds a typed password in encrypted
-    // session storage; expire it with the same sweep (the popup also checks the
-    // timestamp before ever restoring it).
-    protectedMemory
-      .getData('resume.draft')
-      .then(function (draft) {
-        if (draft && typeof draft.at === 'number' && Date.now() - draft.at > RESUME_DRAFT_TTL) {
-          return protectedMemory.clearData('resume.draft');
-        }
-      })
-      .catch(function () {});
-    chrome.storage.local.get('rememberPeriod', function(items) {
-      // -2 is the legacy "forever" value; -1 is the current "never lock". Both
-      // restore the cached entries (and the master key) from local storage so
-      // the vault stays unlocked across browser restarts.
-      if (items.rememberPeriod === -2 || items.rememberPeriod === -1) {
-        console.log('[forgetStuff] Never-lock mode, restoring cache from local');
-        localMemory.getData('secureCache.entries').then(function(raw) {
-          if (raw) {
-            var entries = localMemory.deserialize(raw);
-            if (entries && entries.length > 0) {
-              protectedMemory.setData('secureCache.entries', entries);
-            }
-          }
-        }).catch(function() {});
-        // Also restore the master key so save windows can unlock silently.
-        settings.getCurrentMasterPasswordCacheKey().then(function(key) {
-          if (!key) return;
-          return localMemory.getData(key).then(function(raw) {
-            if (raw) {
-              protectedMemory.setData(key, localMemory.deserialize(raw));
-            }
-          }).catch(function () {});
-        }).catch(function () {});
-      } else {
-        // The vault is locked now: stamp the padlock instead of leaving the last
-        // match count (or a blank badge) behind on every tab.
-        protectedMemory
-          .clearData('secureCache.entries')
-          .then(function () {
-            lockBadgeOnAllTabs();
-          })
-          .catch(function () {});
-      }
-    });
-    settings.getAllForgetTimes().then(function (allTimes) {
-      var now = Date.now();
-      var forgotten = [];
-      for (var key in allTimes) {
-        // If the time has passed but is still positive...
-        if (allTimes[key] < now && allTimes[key] > 0) {
-          forgotten.push(key);
-        }
-      }
-      if (!forgotten.length) return;
-
-      // Claim the expired keys *before* acting. clearForgetTimes is a read-modify-
-      // write on storage, so a second run starting in the same tick would still see
-      // them and repeat every action below.
-      return settings
-        .clearForgetTimes(forgotten)
-        .catch(function () {})
-        .then(function () {
-          forgotten.forEach(function (key) {
-            switch (key) {
-              case 'clearClipboard':
-                clearClipboard();
-                // "Clipboard cleared" is a clipboard event, not a password
-                // expiration: gating it on 'expiration' hid it from anyone who
-                // left the password-expiration toggle off.
-                pushNotification(i18n.t('Clipboard cleared'), 'clipboard', 5);
-                break;
-              default:
-                if (key.indexOf('password') >= 0) {
-                  forgetPassword().then(() => {
-                    pushNotification(i18n.t('Remember password expired'), 'expiration');
-                  });
-                } else {
-                  console.error("I don't know what to do with key", key);
-                }
-            }
-          });
-        });
-    }).catch(function (e) {
-      console.warn('[forgetStuff] failed:', e);
-    }).then(function () {
-      forgetInFlight = false;
-    });
-  }
-
-  function clearClipboard() {
-    // Best-effort only: every failure below is swallowed so the expiry timer
-    // and its notifications are never affected.
-    console.info('Clearing clipboard');
-
-    // Chrome MV3: the service worker has no DOM, so delegate to an offscreen
-    // document. https://developer.chrome.com/docs/extensions/reference/api/offscreen
-    if (chrome.offscreen && typeof chrome.offscreen.createDocument === 'function') {
-      return clearClipboardOffscreen();
-    }
-
-    // Firefox MV2: the background is a page, so clear it directly.
-    emptyClipboardWithDom();
-  }
-
-  function emptyClipboardWithDom() {
-    try {
-      var textarea = document.createElement('textarea');
-      // Same as the offscreen path: an empty selection makes the copy command a
-      // no-op, so copy a single space to actually replace the clipboard.
-      textarea.value = ' ';
-      textarea.setAttribute('readonly', '');
-      textarea.style.position = 'fixed';
-      textarea.style.left = '-9999px';
-      textarea.style.top = '0';
-      document.body.appendChild(textarea);
-      textarea.focus();
-      textarea.select();
-      document.execCommand('copy');
-      document.body.removeChild(textarea);
-    } catch (e) {
-      console.warn('[clearClipboard] Could not clear clipboard:', e);
-    }
-  }
-
-  function clearClipboardOffscreen() {
-    // The unlock agent doubles as the clipboard page (it is a full extension
-    // page with a document), so the clear goes there whenever it is alive —
-    // Chrome allows exactly ONE offscreen document at a time.
-    if (unlockAgentCreated) {
-      return chrome.runtime
-        .sendMessage({ m: 'clearClipboard' })
-        .catch(function (e) {
-          console.warn('[clearClipboard] Offscreen clear failed:', e);
-        });
-    }
-    var created = false;
-
-    function close() {
-      if (!created) return Promise.resolve();
-      try {
-        return chrome.offscreen.closeDocument().catch(function () {});
-      } catch (e) {
-        return Promise.resolve();
-      }
-    }
-
-    var ensureDocument = function () {
-      if (typeof chrome.offscreen.hasDocument === 'function') {
-        return chrome.offscreen.hasDocument().then(function (exists) {
-          return exists;
-        });
-      }
-      // hasDocument() is unavailable before Chrome 116; just try to create it.
-      return Promise.resolve(false);
-    };
-
-    // The offscreen document may not have registered its onMessage listener the
-    // instant createDocument() resolves, so retry a few times before giving up.
-    function sendClearMessage(attempt) {
-      return chrome.runtime.sendMessage({ m: 'clearClipboard' }).catch(function (e) {
-        if (attempt >= 3) throw e;
-        return new Promise(function (resolve) {
-          setTimeout(resolve, 150);
-        }).then(function () {
-          return sendClearMessage(attempt + 1);
-        });
-      });
-    }
-
-    return ensureDocument()
-      .then(function (exists) {
-        if (exists) return;
-        return chrome.offscreen
-          .createDocument({
-            url: 'offscreen.html',
-            reasons: ['CLIPBOARD'],
-            justification: 'Clear the clipboard after the configured expiry interval',
-          })
-          .then(function () {
-            created = true;
-          })
-          .catch(function () {
-            // "Only a single offscreen document may be created" means one
-            // already exists, which is fine for our purposes.
-          });
-      })
-      .then(function () {
-        return sendClearMessage(0);
-      })
-      .catch(function (e) {
-        console.warn('[clearClipboard] Offscreen clear failed:', e);
-      })
-      .then(close, close);
-  }
 
   /*
    * The offscreen unlock agent: a real extension page that can parse kdbx
    * (DOM + wasm), which the service worker cannot. Created on the first
    * in-page unlock request and kept alive afterwards; it also serves the
-   * clipboard clears (see clearClipboardOffscreen).
+   * clipboard clears (see forgetStuff.js).
    */
   var unlockAgentCreated = false;
 
@@ -1659,12 +926,6 @@ function Background(protectedMemory, localMemory, settings) {
       );
     };
     return attempt(false);
-  }
-
-  function forgetPassword() {
-    // The cache key belongs to settings: a database is stored under its cacheId,
-    // not just its title, so composing the key here would drift.
-    return settings.getCurrentMasterPasswordCacheKey().then(protectedMemory.clearData);
   }
 
   // The local-AI bridge: the extension dials out to the MCP bridge's loopback
