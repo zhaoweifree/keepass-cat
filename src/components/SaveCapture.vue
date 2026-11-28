@@ -409,7 +409,7 @@ export default {
           @click="unlockAndPrepare"
         >
           <i v-if="unlocking" class="fa fa-spinner fa-spin" aria-hidden="true" />
-          {{ unlocking ? $t('Unlocking database...') : $t('Unlock and save') }}
+          {{ unlocking ? $t('Unlocking database...') : $t('Unlock') }}
         </button>
         <button type="button" class="sc-btn" :disabled="unlocking" @click="cancel">
           {{ $t('Cancel') }}

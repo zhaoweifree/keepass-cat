@@ -6,7 +6,12 @@
  * pair per tab) and `capture.queue` (unhandled logins, the badge count).
  * Message names and storage keys are unchanged.
  */
-import { CAPTURE_CANDIDATE_TTL_MS, CAPTURE_QUEUE_TTL_MS } from '@/lib/constants.js';
+import {
+  CAPTURE_CANDIDATE_TTL_MS,
+  CAPTURE_PAGE_READY_TTL_MS,
+  CAPTURE_QUEUE_TTL_MS,
+} from '@/lib/constants.js';
+import { loginUrlRank } from '@/lib/matchLevel.js';
 
 export const CAPTURE_CANDIDATE_KEY = 'captureCandidate';
 export const CAPTURE_QUEUE_KEY = 'capture.queue';
@@ -30,6 +35,12 @@ export function createCaptureQueue(deps) {
   var decrypt = deps.decrypt;
   var updateBadge = deps.updateBadge;
   var i18n = deps.i18n;
+
+  /*
+   * Items whose queue write did not land, keyed by id, so the save window can
+   * still render them (see promptNow). Cleared when the item is handled.
+   */
+  var memoryItems = {};
 
   /* The stored queue without expired items; expired writes refresh the badge. */
   function fresh() {
@@ -107,36 +118,171 @@ export function createCaptureQueue(deps) {
   }
 
   /*
-   * The content script noticed a submitted login. Store it encrypted, then
-   * open the standalone save window immediately (no success detection).
+   * The content script noticed a real login submit. Keep the pair encrypted
+   * as a PENDING candidate — no save window until a success signal arrives
+   * (navigation, SPA form gone, or an explicit content-script confirmation).
    */
   function submit(message, sender) {
     return settings
       .getSetSavePromptEnabled()
       .then(function (enabled) {
-        if (!enabled) return;
+        if (!enabled) {
+          console.log('[capture] submit ignored: save prompt is disabled');
+          return;
+        }
         var tab = sender && sender.tab;
         if (!tab || typeof tab.id !== 'number') return;
         var password = typeof message.p === 'string' ? message.p : '';
         if (!password) return;
-        // The form's own URL is the origin the entry should match later.
-        var url = ((sender.url || tab.url || '').split(/[?#]/))[0];
+        /*
+         * The form's own URL is the origin the entry should match later — but a
+         * login form often lives in a same-site iframe (smzdm.com's modal is at
+         * zhiyou.smzdm.com/user/login/window/). Saving the widget URL would
+         * never match the page the user actually visits, so the top-level page
+         * wins whenever it belongs to the same site.
+         */
+        var frameUrl = ((sender.url || tab.url || '').split(/[?#]/))[0];
+        var pageUrl = ((tab.url || '').split(/[?#]/))[0];
+        var url = frameUrl;
+        if (/^https?:/i.test(pageUrl) && (!frameUrl || sameSite(pageUrl, frameUrl))) {
+          url = pageUrl;
+        }
         if (!/^https?:/i.test(url)) return;
         var candidate = {
           tabId: tab.id,
           username: typeof message.u === 'string' ? message.u.slice(0, 512) : '',
           password: password.slice(0, 1024),
           url: url,
+          // Whether the submitting document WAS the tab's document. A fresh
+          // document announcing itself only proves a login when the submit
+          // happened in the top frame; a widget's own reload proves nothing.
+          fromTop: message.top !== false,
           at: Date.now(),
         };
-        return protectedMemory
-          .setData(CAPTURE_CANDIDATE_KEY, candidate)
-          .then(function () {
-            return promptNow(tab.id, candidate);
-          })
-          .catch(function () {});
+        console.log('[capture] submit stored for ' + url);
+        return protectedMemory.setData(CAPTURE_CANDIDATE_KEY, candidate).catch(function (e) {
+          console.warn('[capture] candidate write failed:', e);
+        });
+      })
+      .catch(function (e) {
+        console.warn('[capture] submit failed:', e);
+      });
+  }
+
+  /*
+   * Login success. `url` (when present) must differ from the login URL so a
+   * plain refresh or the pagehide of an abandoned form cannot confirm it.
+   * `form-gone` is the SPA case: the form disappeared after an AJAX login and
+   * the URL may legitimately stay put. `page-ready` is the fresh-document case
+   * (a classic POST that renders its result at the SAME url): the content
+   * script only sends it from a document with no password field at all.
+   */
+  function confirmLogin(tabId, url, reason) {
+    return protectedMemory
+      .getData(CAPTURE_CANDIDATE_KEY)
+      .then(function (cand) {
+        if (!cand || cand.tabId !== tabId) return;
+        if (Date.now() - cand.at > CAPTURE_CANDIDATE_TTL_MS) {
+          console.log('[capture] candidate expired, dropped');
+          return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY);
+        }
+        // A page-ready hint is only trustworthy while a login redirect would
+        // still be in flight; later on, browsing the same site would misfire.
+        if (reason === 'page-ready') {
+          if (Date.now() - cand.at > CAPTURE_PAGE_READY_TTL_MS) {
+            console.log('[capture] page-ready too late, ignored');
+            return;
+          }
+          // A fresh top document is the result of a top-frame POST. When the
+          // form lived in an iframe, that document is somebody else's page
+          // (smzdm's login page has no password field of its own), so it
+          // cannot speak for the submit.
+          if (!cand.fromTop) {
+            console.log('[capture] page-ready from a widget submit, ignored');
+            return;
+          }
+        }
+        var usesUrl = reason !== 'form-gone' && reason !== 'page-ready';
+        if (usesUrl && url) {
+          // A same-URL navigation is a refresh, not a login. Sub-frame
+          // navigations only count within the site that held the login form,
+          // so an unrelated ad/network frame cannot confirm the prompt.
+          if (normalizeCaptureUrl(url) === normalizeCaptureUrl(cand.url)) return;
+        }
+        if (url && reason !== 'form-gone') {
+          // Same site (including a login iframe on a sibling subdomain) is
+          // enough; an unrelated host cannot confirm the prompt.
+          if (!sameSite(cand.url, url)) return;
+        }
+        console.log('[capture] confirmed via ' + reason + ' -> ' + (url || '(same url)'));
+        return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY).then(function () {
+          return promptNow(tabId, cand);
+        });
+      })
+      .catch(function (e) {
+        console.warn('[capture] confirm failed:', e);
+      });
+  }
+
+  function site(host) {
+    var parts = String(host || '').toLowerCase().split('.');
+    return parts.length > 2 ? parts.slice(-2).join('.') : parts.join('.');
+  }
+
+  function sameSite(fromUrl, toUrl) {
+    try {
+      return site(new URL(fromUrl).hostname) === site(new URL(toUrl).hostname);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /* A failed login (error message, timeout, closed tab) never reaches the queue. */
+  function dropCandidate(tabId) {
+    return protectedMemory
+      .getData(CAPTURE_CANDIDATE_KEY)
+      .then(function (cand) {
+        if (cand && cand.tabId === tabId) return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY);
       })
       .catch(function () {});
+  }
+
+  /*
+   * The saved entry a just-submitted login belongs to, or null. URLs are
+   * compared by site (see loginUrlRank) rather than as strings: a login saved
+   * for https://www.smzdm.com/ is the same credential as the form at
+   * https://zhiyou.smzdm.com/user/login/, and string equality is what made the
+   * extension offer an already-saved password again. A matching password is
+   * decisive; otherwise the closest URL wins so an update targets the right
+   * entry.
+   */
+  function findSavedLogin(entries, cand) {
+    var targetUser = String(cand.username || '').trim();
+    var closest = null;
+    var closestRank = 0;
+    var saved = null;
+    var savedRank = 0;
+    for (var i = 0; i < entries.length; i++) {
+      var e = entries[i];
+      if (!e || !e.url) continue;
+      var rank = loginUrlRank(cand.url, e.url);
+      if (!rank) continue;
+      if (String(decrypt(e, 'userName') || '').trim() !== targetUser) continue;
+      if (decrypt(e, 'password') === cand.password) {
+        if (rank > savedRank) {
+          saved = e;
+          savedRank = rank;
+        }
+        continue;
+      }
+      if (rank > closestRank) {
+        closest = e;
+        closestRank = rank;
+      }
+    }
+    if (saved) return { entry: saved, passwordMatches: true };
+    if (closest) return { entry: closest, passwordMatches: false };
+    return null;
   }
 
   /*
@@ -148,20 +294,17 @@ export function createCaptureQueue(deps) {
       .then(function (entries) {
         var targetUrl = normalizeCaptureUrl(cand.url);
         var targetUser = String(cand.username || '').trim();
-        var sameAccount = null;
-        if (entries) {
-          for (var i = 0; i < entries.length; i++) {
-            var e = entries[i];
-            if (normalizeCaptureUrl(e.url) !== targetUrl) continue;
-            if (String(e.userName || '').trim() !== targetUser) continue;
-            if (decrypt(e, 'password') === cand.password) {
-              return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY).then(function () {
-                return 'duplicate';
-              });
-            }
-            if (!sameAccount) sameAccount = e;
-          }
+        var match = entries ? findSavedLogin(entries, cand) : null;
+        if (match && match.passwordMatches) {
+          // Same site + username + password: nothing to write and nothing to
+          // say. The pair is dropped silently — a login the user already has
+          // must not produce a window or a notification.
+          console.log('[capture] duplicate, nothing to save (silent)');
+          return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY).then(function () {
+            return 'duplicate';
+          });
         }
+        var sameAccount = match ? match.entry : null;
         return fresh().then(function (queue) {
           /*
            * One item per URL+username. Older versions could stack up, so the
@@ -198,16 +341,31 @@ export function createCaptureQueue(deps) {
             ) !== itemKey;
           });
           kept.push(item);
-          return protectedMemory.setData(CAPTURE_QUEUE_KEY, kept).then(function () {
-            updateBadge();
-            return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY).then(function () {
+          // The window is opened from memory, so a failed queue write (session
+          // storage quota, a storage hiccup) degrades to "prompt still shows,
+          // item not listed in the popup" instead of "nothing happens at all".
+          memoryItems[item.id] = item;
+          return protectedMemory
+            .setData(CAPTURE_QUEUE_KEY, kept)
+            .then(function () {
+              updateBadge();
+            })
+            .catch(function (e) {
+              console.warn('[capture] queue write failed, prompt served from memory:', e);
+            })
+            .then(function () {
+              return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY).catch(function () {});
+            })
+            .then(function () {
+              console.log('[capture] prompting for ' + cand.url);
               openCaptureWindow(item.id);
               return 'prompted';
             });
-          });
         });
       })
-      .catch(function () {});
+      .catch(function (e) {
+        console.warn('[capture] prompt failed:', e);
+      });
   }
 
   function confirm(message) {
@@ -240,6 +398,7 @@ export function createCaptureQueue(deps) {
   }
 
   function drop(id) {
+    delete memoryItems[id];
     return fresh()
       .then(function (queue) {
         var next = queue.filter(function (item) {
@@ -254,6 +413,9 @@ export function createCaptureQueue(deps) {
 
   function getItem(message) {
     var wantId = message && message.id;
+    // The window is opened from memory first (see promptNow): check there too
+    // so a queue that failed to persist still renders its item.
+    if (wantId && memoryItems[wantId]) return Promise.resolve({ item: memoryItems[wantId] });
     return protectedMemory
       .getData(CAPTURE_QUEUE_KEY)
       .then(function (queue) {
@@ -294,6 +456,8 @@ export function createCaptureQueue(deps) {
   return {
     fresh: fresh,
     submit: submit,
+    confirmLogin: confirmLogin,
+    dropCandidate: dropCandidate,
     confirm: confirm,
     cancel: function (message) {
       return drop(message && message.id);

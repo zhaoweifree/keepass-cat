@@ -28,19 +28,28 @@ export default {
       toast: '',
       toastKind: '',
       toastTimer: null,
-      // The vault is locked: saving needs a master password first, and the
-      // item the user asked to save shows the inline unlock field.
-      unlockPromptId: null,
-      unlockPassword: '',
-      unlocking: false,
+      // Editable detail dialog for one queued login. When the vault is locked
+      // the dialog starts at the master-password step and only reveals the
+      // editable fields after a successful unlock.
+      editId: null,
+      editState: 'ready',
+      editForm: { url: '', username: '', password: '' },
+      editGroupChoice: '',
+      editGroupPathNew: '',
+      editGroups: [],
+      editPassword: '',
+      editUnlocking: false,
+      editReveal: false,
     };
   },
   computed: {
+    editItem() {
+      return this.items.find((item) => item.id === this.editId) || null;
+    },
     /*
-     * NOTE: intentionally NOT a computed property — keepassService.isDbLoaded()
-     * is a plain method over non-reactive internal state, so a computed would
-     * cache its first result forever and lock the save flow out after the
-     * inline unlock. Call it as a method instead.
+     * NOTE: keepassService.isDbLoaded() is intentionally still a method, not a
+     * computed property: it reads non-reactive internal state and a computed
+     * would cache the first result forever after an unlock.
      */
   },
   mounted() {
@@ -157,7 +166,7 @@ export default {
       } catch (e) {}
       this.items = this.items.filter((item) => item.id !== id);
     },
-    async saveItem(item) {
+    async saveItem(item, options) {
       if (this.savingId) return;
       // The vault may not be loaded in *this* page yet (the popup can render
       // from the entry cache without ever running a full unlock). While a
@@ -166,9 +175,8 @@ export default {
       if (!this.dbLoaded()) {
         const ok = await this.unlockSilently();
         if (!ok) {
-          // Truly locked: the item expands the master-password field.
-          this.unlockPromptId = item.id;
-          this.unlockPassword = '';
+          // Truly locked: let the user review/edit the item after unlocking.
+          this.openEditor(item);
           return;
         }
       }
@@ -204,9 +212,21 @@ export default {
           return;
         }
         if (match) {
+          // The list's normal path only refreshes the password. The editor
+          // writes all four editable fields, otherwise editing a URL or a
+          // username would appear to work but be discarded here.
+          const fields =
+            options && options.fullFields
+              ? {
+                  title: title,
+                  userName: item.username || '',
+                  url: item.url || '',
+                  password: item.password || '',
+                }
+              : { password: item.password };
           buffer = await this.keepassService.saveEntry(
             match.id,
-            { password: item.password },
+            fields,
             [],
             [],
             undefined,
@@ -265,12 +285,59 @@ export default {
       }
     },
     /*
-     * Locked-vault save: unlock right here (with the chosen keyfile, same as
-     * the unlock screen) and continue with the save in one step.
+     * Detail dialog. "View" replaces the old direct Save button: nothing is
+     * written until the user has seen and confirmed the editable fields.
      */
-    async unlockAndSave(item) {
-      if (this.unlocking) return;
-      this.unlocking = true;
+    async openEditor(item) {
+      this.editId = item.id;
+      this.editForm = {
+        url: item.url || '',
+        username: item.username || '',
+        password: item.password || '',
+      };
+      this.editGroupChoice = '';
+      this.editGroupPathNew = '';
+      this.editPassword = '';
+      this.editReveal = false;
+      this.editGroups = [];
+      this.editState = 'loading';
+      const ready = this.dbLoaded() || (await this.unlockSilently());
+      if (!ready) {
+        this.editState = 'locked';
+        return;
+      }
+      this.loadEditorGroups();
+      if (item.groupUuid) {
+        this.editGroupChoice = item.groupUuid;
+      } else {
+        const byPath = this.editGroups.find((group) => group.path === item.groupPath);
+        if (byPath) this.editGroupChoice = byPath.uuid;
+        else if (item.groupPath) {
+          this.editGroupChoice = '__new__';
+          this.editGroupPathNew = item.groupPath;
+        }
+      }
+      this.editState = 'ready';
+    },
+    closeEditor() {
+      this.editId = null;
+      this.editState = 'ready';
+      this.editPassword = '';
+    },
+    loadEditorGroups() {
+      try {
+        this.editGroups =
+          this.keepassService && this.keepassService.getGroups
+            ? this.keepassService.getGroups() || []
+            : [];
+      } catch (e) {
+        this.editGroups = [];
+      }
+    },
+    /* Unlock only. The editable form appears next; saving is a second click. */
+    async unlockEditor() {
+      if (this.editUnlocking) return;
+      this.editUnlocking = true;
       try {
         const bufferPromise = this.keepassService.getChosenDatabaseFile();
         let keyFile;
@@ -283,27 +350,49 @@ export default {
         } catch (e) {}
         const key = await this.keepassService.getMasterKey(
           bufferPromise,
-          this.unlockPassword,
+          this.editPassword,
           keyFile
         );
         const dec = await this.keepassService.getDecryptedData(bufferPromise, key);
         if (!dec) throw new Error(this.$t('invalid keyfile or KDBX file'));
-        this.unlockPassword = '';
-        this.unlockPromptId = null;
-        // Cache the key per the auto-lock setting, same as the unlock screen.
+        this.editPassword = '';
         try {
           const period = await this.settings.getSetDefaultRememberPeriod();
           const forgetTime = period === -1 ? -1 : Date.now() + 60000 * period;
           await this.settings.cacheMasterPassword(key, { forgetTime: forgetTime });
         } catch (e) {}
-        await this.saveItem(item);
+        this.loadEditorGroups();
+        this.editState = 'ready';
       } catch (e) {
         this.showToast(
           'error',
           this.$t('Error: ') + (e && e.message ? e.message : String(e))
         );
       }
-      this.unlocking = false;
+      this.editUnlocking = false;
+    },
+    editorGroupRef() {
+      if (this.editGroupChoice === '__new__') {
+        return { groupUuid: '', groupPath: this.editGroupPathNew.trim() };
+      }
+      if (this.editGroupChoice) {
+        return { groupUuid: this.editGroupChoice, groupPath: '' };
+      }
+      return { groupUuid: '', groupPath: '' };
+    },
+    async saveEditor() {
+      const original = this.editItem;
+      if (!original || !this.editForm.url.trim()) return;
+      const group = this.editorGroupRef();
+      const updated = Object.assign({}, original, {
+        url: this.editForm.url.trim(),
+        username: this.editForm.username,
+        password: this.editForm.password,
+        groupUuid: group.groupUuid,
+        groupPath: group.groupPath,
+      });
+      this.closeEditor();
+      await this.saveItem(updated, { fullFields: true });
     },
   },
 };
@@ -347,10 +436,10 @@ export default {
           type="button"
           class="save-prompt-btn is-save"
           :disabled="!!savingId"
-          @click="saveItem(item)"
+          @click="openEditor(item)"
         >
           <i v-if="savingId === item.id" class="fa fa-spinner fa-spin" aria-hidden="true" />
-          {{ $t('Save') }}
+          {{ $t('View') }}
         </button>
         <button
           type="button"
@@ -361,27 +450,91 @@ export default {
           {{ $t('Cancel') }}
         </button>
       </div>
-      <!-- Locked vault: the save continues after the inline unlock. -->
-      <div v-if="unlockPromptId === item.id" class="save-prompt-unlock">
-        <input
-          v-model="unlockPassword"
-          type="password"
-          :placeholder="$t('Master password')"
-          autocomplete="off"
-          @keydown.enter="unlockAndSave(item)"
-        />
-        <button
-          type="button"
-          class="save-prompt-btn is-save"
-          :disabled="unlocking"
-          @click="unlockAndSave(item)"
-        >
-          <i v-if="unlocking" class="fa fa-spinner fa-spin" aria-hidden="true" />
-          {{ unlocking ? $t('Unlocking database...') : $t('Unlock and save') }}
-        </button>
-      </div>
     </div>
     <div v-if="toast" class="save-prompt-toast" :class="'is-' + toastKind">{{ toast }}</div>
+
+    <!-- Editable detail dialog for one queued login. -->
+    <div v-if="editItem" class="save-edit-backdrop" @click.self="closeEditor">
+      <div class="save-edit-dialog" role="dialog" aria-modal="true" :aria-label="$t('Edit login')">
+        <div class="save-edit-head">
+          <strong>{{ $t('Edit login') }}</strong>
+          <button type="button" class="save-edit-x" :aria-label="$t('Cancel')" @click="closeEditor">
+            ×
+          </button>
+        </div>
+
+        <div v-if="editState === 'locked'" class="save-edit-locked">
+          <p class="save-edit-sub">{{ $t('Unlock your database to edit this login.') }}</p>
+          <input
+            v-model="editPassword"
+            type="password"
+            :placeholder="$t('Master password')"
+            autocomplete="off"
+            @keydown.enter="unlockEditor"
+          />
+          <button
+            type="button"
+            class="save-prompt-btn is-save"
+            :disabled="editUnlocking"
+            @click="unlockEditor"
+          >
+            <i v-if="editUnlocking" class="fa fa-spinner fa-spin" aria-hidden="true" />
+            {{ editUnlocking ? $t('Unlocking database...') : $t('Unlock') }}
+          </button>
+        </div>
+
+        <div v-else-if="editState === 'ready'" class="save-edit-body">
+          <label class="save-edit-field">
+            <span>{{ $t('URL') }}</span>
+            <input v-model="editForm.url" type="text" spellcheck="false" />
+          </label>
+          <label class="save-edit-field">
+            <span>{{ $t('Username') }}</span>
+            <input v-model="editForm.username" type="text" spellcheck="false" />
+          </label>
+          <label class="save-edit-field">
+            <span>{{ $t('Password') }}</span>
+            <span class="save-edit-pass">
+              <input
+                v-model="editForm.password"
+                :type="editReveal ? 'text' : 'password'"
+                spellcheck="false"
+              />
+              <button type="button" class="save-prompt-eye" @click="editReveal = !editReveal">
+                <i :class="['fa', editReveal ? 'fa-eye-slash' : 'fa-eye']" aria-hidden="true" />
+              </button>
+            </span>
+          </label>
+          <label class="save-edit-field">
+            <span>{{ $t('Group') }}</span>
+            <select v-model="editGroupChoice">
+              <option value="">{{ $t('Default group') }}</option>
+              <option v-for="g in editGroups" :key="g.uuid" :value="g.uuid">{{ g.path }}</option>
+              <option value="__new__">{{ $t('New group...') }}</option>
+            </select>
+          </label>
+          <input
+            v-if="editGroupChoice === '__new__'"
+            v-model="editGroupPathNew"
+            class="save-edit-new-group"
+            type="text"
+            :placeholder="$t('e.g. Social/Mail — levels separated by /')"
+            spellcheck="false"
+          />
+          <div class="save-prompt-actions">
+            <button type="button" class="save-prompt-btn is-save" @click="saveEditor">
+              {{ $t('Save changes') }}
+            </button>
+            <button type="button" class="save-prompt-btn is-cancel" @click="closeEditor">
+              {{ $t('Cancel') }}
+            </button>
+          </div>
+        </div>
+        <div v-else class="save-edit-loading">
+          <i class="fa fa-spinner fa-spin" aria-hidden="true" />
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -530,23 +683,115 @@ export default {
   }
 }
 
-.save-prompt-unlock {
+.save-edit-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
   display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px;
+  background: rgba(22, 31, 44, 0.45);
+}
+
+.save-edit-dialog {
+  width: 100%;
+  max-width: 360px;
+  max-height: calc(100vh - 20px);
+  overflow-y: auto;
+  box-sizing: border-box;
+  padding: 12px;
+  border-radius: 10px;
+  background: #ffffff;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.24);
+}
+
+.save-edit-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+  font-size: 0.98em;
+}
+
+.save-edit-x {
+  border: none;
+  background: none;
+  color: #78849a;
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.save-edit-sub {
+  margin: 0 0 8px 0;
+  font-size: 0.9em;
+  color: #55606e;
+}
+
+.save-edit-locked {
+  display: flex;
+  flex-direction: column;
   gap: 8px;
-  margin-top: 6px;
 
   input {
-    flex: 1;
-    min-width: 0;
-    padding: 5px 8px;
-    border: 1px solid #cfd8e0;
-    border-radius: 6px;
-    font: inherit;
+    width: 100%;
     box-sizing: border-box;
+    padding: 7px 9px;
+    border: 1px solid #cfd8e0;
+    border-radius: 7px;
+    font: inherit;
+  }
+}
+
+.save-edit-body {
+  .save-edit-field {
+    display: block;
+    margin-bottom: 9px;
+
+    > span:first-child {
+      display: block;
+      margin-bottom: 3px;
+      font-size: 12px;
+      color: #55606e;
+    }
+
+    input,
+    select {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 7px 9px;
+      border: 1px solid #cfd8e0;
+      border-radius: 7px;
+      font: inherit;
+      color: #1f2933;
+      background: #ffffff;
+    }
   }
 
-  .save-prompt-btn {
-    flex: none;
+  .save-edit-pass {
+    position: relative;
+    display: block;
+
+    input {
+      padding-right: 32px;
+    }
   }
+}
+
+.save-edit-new-group {
+  width: 100%;
+  box-sizing: border-box;
+  margin: -4px 0 9px 0;
+  padding: 7px 9px;
+  border: 1px solid #cfd8e0;
+  border-radius: 7px;
+  font: inherit;
+}
+
+.save-edit-loading {
+  padding: 18px 0;
+  text-align: center;
+  color: #78849a;
 }
 </style>

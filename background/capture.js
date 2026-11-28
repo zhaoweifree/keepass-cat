@@ -1,13 +1,18 @@
 /*
- * Login capture: notice that the user just submitted a username/password pair
- * and hand it to the background immediately. The background opens the
- * standalone save window (a real extension popup window, not an overlay in
- * this page) as soon as the submit happens — it no longer waits to decide
- * whether the login "succeeded".
+ * Login capture: notice a REAL login submit, then wait for a success signal
+ * before asking the background to save anything.
  *
- * Everything starts here in the page. The captured values never persist here
- * and never go to the network; only the background holds them, encrypted in
- * session storage, until the save window writes or drops them.
+ * Two rules keep this from firing on ordinary clicks (a privacy checkbox, the
+ * username field itself, a "show password" toggle):
+ *   1. Only an actual submit control counts. A form/login CONTAINER never does
+ *      — walking up from a clicked checkbox to `<form class="login-form">`
+ *      used to be enough to trigger a save prompt.
+ *   2. The credentials are held locally until the page navigates away from the
+ *      login URL, the login form disappears, or the background sees a
+ *      navigation in that tab. An error message or a timeout drops them.
+ *
+ * The background owns the encrypted pending record, so a real navigation
+ * (which destroys this content script) can still be confirmed there.
  */
 import { isVisible } from '@/lib/utils.js';
 import {
@@ -16,17 +21,27 @@ import {
   isUsernameCandidate,
 } from './fieldDetect.js';
 
-// Re-injections (every autofill drops a fresh copy of this bundle) must not
-// stack duplicate listeners on the frame.
 var armed = false;
 
-// One login commonly fires several triggers (Enter in the password field AND
-// the form's submit event, or the button click AND the submit event). Same
-// values within this window count as one attempt.
+// One login commonly fires several triggers (Enter and the form submit event,
+// or the button click and submit). Same values within this window are one try.
 var DEDUPE_MS = 8000;
 var lastSentAt = 0;
 var lastSentUser = '';
 var lastSentPassword = '';
+
+// Watch budget: a login that never navigates and never hides its form is not
+// a successful login we can recognise. Dropping it is safer than a false
+// prompt on every half-typed form.
+var WATCH_MS = 30000;
+var WATCH_TICK_MS = 400;
+
+// A form that clears its password field on submit must not be read as a
+// successful login in the same tick; wait for the page to settle first.
+var SETTLE_MS = 1200;
+
+var pending = null;
+var watcher = null;
 
 export function initCapture() {
   if (armed) return;
@@ -35,12 +50,60 @@ export function initCapture() {
   document.addEventListener('submit', onFormSubmit, true);
   document.addEventListener('keydown', onKeyDown, true);
   document.addEventListener('click', onClick, true);
+  // Best effort for a full navigation: the background's webNavigation
+  // listener is the authoritative confirmation when this frame is destroyed.
+  window.addEventListener('pagehide', onPageHide, true);
+  announcePageReady();
+}
+
+/*
+ * A document that carries no password field cannot be a login form: if this is
+ * the page that loaded right after a submit in this tab, the login succeeded.
+ * The background owns the decision (it holds the pending candidate), so this is
+ * only a hint — and it is what makes same-URL logins work: a classic POST that
+ * renders its result at the SAME url changes nothing the background can see,
+ * and the content script that watched the form is gone with the old document.
+ */
+function announcePageReady() {
+  try {
+    if (window.top !== window) return;
+    if (visiblePasswordInputs().length) return;
+    send({ m: 'capturePageReady', url: shortUrl(location.href) });
+  } catch (e) {}
+}
+
+function shortUrl(url) {
+  return String(url || '').split(/[?#]/)[0];
+}
+
+function onPageHide() {
+  if (!pending) return;
+  // Only the top document speaks for the tab. A login WIDGET that reloads
+  // itself (smzdm's modal does this to run a captcha) unloads too, and that
+  // was being read as a successful login; the tab-level navigation is what
+  // confirms a login, and the background sees it on its own.
+  if (window.top !== window) return;
+  finish('navigation', shortUrl(location.href));
 }
 
 function onFormSubmit(event) {
   var form = event && event.target;
   if (!form || !form.querySelectorAll) return;
-  reportCredentials();
+  // A login form has a password field and something to sign in with. A
+  // newsletter or search form never produces a save prompt.
+  var passwordInputs = form.querySelectorAll('input[type="password"]');
+  if (!passwordInputs.length) return;
+  var hasUser = false;
+  var inputs = form.querySelectorAll('input');
+  for (var i = 0; i < inputs.length; i++) {
+    if (inputs[i].type === 'password') continue;
+    if (isFillableField(inputs[i], document) && isUsernameCandidate(inputs[i])) {
+      hasUser = true;
+      break;
+    }
+  }
+  if (!hasUser && passwordInputs.length !== 1) return;
+  armCandidate();
 }
 
 function onKeyDown(event) {
@@ -50,31 +113,89 @@ function onKeyDown(event) {
   if (!field.value) return;
   if ((field.getAttribute('type') || '').toLowerCase() !== 'password') return;
   if (!isFillableField(field, document) || !isVisible(field)) return;
-  reportCredentials();
+  armCandidate();
+}
+
+/* Identity attributes only: `class` is far too broad (a whole login page can
+ * carry "login" in a wrapper's class) and was the source of false prompts. */
+function strongHints(node) {
+  if (!node || node.nodeType !== 1) return '';
+  return [
+    node.id,
+    node.getAttribute('name'),
+    node.getAttribute('data-testid'),
+    node.getAttribute('aria-label'),
+    node.getAttribute('title'),
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+}
+
+function isPasswordToggle(node) {
+  return /show.?password|hide.?password|password.?toggle|password.?eye|\beye\b|显示密码|隐藏密码|可见/.test(
+    [strongHints(node), node.getAttribute && node.getAttribute('class')].filter(Boolean).join(' ')
+  );
+}
+
+var LOGIN_TEXT =
+  /^(登录|登入|登\s*录|立即登录|确认登录|log\s*in|sign\s*in|submit|continue)$/i;
+
+var SUBMIT_HINT =
+  /login_submit|login-submit|signin_submit|sign-in-submit|btn_login|btn-login|login_btn|submit_login|submit-login/;
+
+/*
+ * Only a control that IS the login action. Container elements are excluded by
+ * the caller as soon as the walk reaches a FORM or LABEL.
+ *
+ * Every kind of control is judged by what it says about itself, because the
+ * shape alone is unreliable: UI kits emit `<button type="button">登录</button>`
+ * and submit through JS (smzdm.com's login modal does exactly that), while
+ * `<a>`/`<div id="login_submit">` does the same on other pages. A control whose
+ * own caption is "登录/Log in" is the login action whatever its tag — a field
+ * or a container never carries that caption.
+ */
+function isSubmitControl(node) {
+  if (!node || node.nodeType !== 1) return false;
+  var tag = node.tagName.toLowerCase();
+  var type = (node.getAttribute('type') || '').toLowerCase();
+  if (tag === 'textarea' || tag === 'select') return false;
+  if (tag === 'input' && type !== 'submit' && type !== 'image' && type !== 'button') {
+    return false;
+  }
+  if (type === 'reset') return false;
+  // A native submit control needs no further evidence.
+  if (type === 'submit' || type === 'image') return true;
+  var strong = strongHints(node);
+  var text = ((tag === 'input' ? node.value : node.textContent) || '').trim().toLowerCase();
+  if (SUBMIT_HINT.test(strong)) return true;
+  if (LOGIN_TEXT.test(text)) return true;
+  if (node.getAttribute('role') === 'button' && LOGIN_TEXT.test(strong)) return true;
+  return false;
 }
 
 function onClick(event) {
   var node = event && event.target;
   if (!node || !node.closest) return;
-  // Submit-ish controls only: type="button"/"reset" (show-password toggles,
-  // clear buttons) and plain spans/links stay out. A button with no type
-  // attribute defaults to submit, so it counts.
-  var button = node.closest('button, input[type="submit"], input[type="button"]');
-  if (!button) return;
-  var type = (button.getAttribute('type') || '').toLowerCase();
-  if (type === 'button' || type === 'reset') return;
-  if (button.disabled) return;
-  // A form that holds a filled password input makes this a login attempt;
-  // without a form, any filled password field on the page does.
-  reportCredentials();
+  for (var cur = node; cur && cur !== document.documentElement; cur = cur.parentElement) {
+    if (cur.nodeType !== 1) continue;
+    var tag = cur.tagName.toLowerCase();
+    // Stop at the container: a `<form class="login-form">` or a label is not
+    // a submit button, whatever its class name says.
+    if (tag === 'form' || tag === 'label') return;
+    if (cur.disabled) return;
+    if (isPasswordToggle(cur)) return;
+    if (isSubmitControl(cur)) {
+      armCandidate();
+      return;
+    }
+  }
 }
 
 /*
  * Pick the credentials the user is signing in with. The password comes from
  * the fill paths' own pairing (focused pair first, then any pair with a value,
  * then a lonely password), so capture agrees with what autofill would fill.
- * The username falls back to a page-wide scan because two-step logins keep the
- * username input hidden-but-filled by the time the password step submits.
  */
 function collectCapturedCredentials() {
   var fields = collectFields(document, window);
@@ -122,8 +243,6 @@ function collectCapturedCredentials() {
       if (!field.value) continue;
       var type = (field.getAttribute('type') || '').toLowerCase();
       if (type === 'password' || type === 'hidden') continue;
-      // Excluded fields (search boxes, newsletter forms, captchas) are not
-      // usernames even when their name matches the username-ish patterns.
       if (!isFillableField(field, document)) continue;
       if (isUsernameCandidate(field)) {
         username = field.value;
@@ -138,7 +257,99 @@ function collectCapturedCredentials() {
   };
 }
 
-function reportCredentials() {
+function send(message) {
+  try {
+    chrome.runtime.sendMessage(message);
+  } catch (e) {}
+}
+
+function visiblePasswordInputs() {
+  return Array.from(document.querySelectorAll('input[type="password"]')).filter(function (input) {
+    return isVisible(input);
+  });
+}
+
+function hasSignedInMarker() {
+  var body = (document.body && document.body.innerText) || '';
+  return /退出登录|退出帐号|退出账号|登出|个人中心|我的账户|我的帐号|sign\s*out|log\s*out|my\s*account|dashboard/i.test(
+    body.slice(0, 20000)
+  );
+}
+
+function pageSignalsSuccess() {
+  // Give the page a moment: forms that clear the field on submit would other-
+  // wise look "logged in" before the server has answered.
+  if (!pending || Date.now() - pending.at < SETTLE_MS) return false;
+  var visible = visiblePasswordInputs();
+  // The login form is gone from the page: that is the success signal on its
+  // own (SPA swap, modal close, in-page navigation). Requiring a "sign out"
+  // word on top of it made every site without a literal marker time out.
+  if (!visible.length) return true;
+  // Field still on screen but emptied: only a signed-in marker makes that a
+  // success, because some sites clear before validating.
+  var filled = visible.filter(function (input) {
+    return !!input.value;
+  });
+  if (filled.length) return false;
+  return hasSignedInMarker();
+}
+
+function pageSignalsFailure() {
+  var body = (document.body && document.body.innerText) || '';
+  // Only meaningful while the login form is still on screen.
+  if (!visiblePasswordInputs().length) return false;
+  return /密码错误|账号或密码错误|用户名或密码错误|登录失败|验证失败|incorrect password|wrong password|invalid (?:username|password|credentials)|login failed/i.test(
+    body.slice(0, 20000)
+  );
+}
+
+function stopWatcher() {
+  if (watcher !== null) {
+    clearInterval(watcher);
+    watcher = null;
+  }
+}
+
+function finish(reason, url) {
+  if (!pending) return;
+  var item = pending;
+  pending = null;
+  stopWatcher();
+  send({ m: 'captureSuccess', reason: reason, url: url || shortUrl(location.href) });
+  void item;
+}
+
+function abandon(reason) {
+  if (!pending) return;
+  pending = null;
+  stopWatcher();
+  send({ m: 'captureFailure', reason: reason });
+}
+
+function watchForSuccess() {
+  stopWatcher();
+  watcher = setInterval(function () {
+    if (!pending) return stopWatcher();
+    if (shortUrl(location.href) !== pending.url) {
+      // A frame that navigates is not proof: a login widget moves between its
+      // own steps all the time. The tab's own navigation confirms instead.
+      if (window.top !== window) return;
+      finish('navigation', shortUrl(location.href));
+      return;
+    }
+    if (pageSignalsFailure()) {
+      abandon('login-error');
+      return;
+    }
+    if (pageSignalsSuccess()) {
+      finish('form-gone');
+      return;
+    }
+    if (Date.now() - pending.at > WATCH_MS) abandon('timeout');
+  }, WATCH_TICK_MS);
+}
+
+function armCandidate() {
   var creds = collectCapturedCredentials();
   if (!creds || !creds.p) return;
 
@@ -150,8 +361,16 @@ function reportCredentials() {
   lastSentUser = creds.u;
   lastSentPassword = creds.p;
 
-  try {
-    chrome.runtime.sendMessage({ m: 'captureSubmit', u: creds.u, p: creds.p });
-  } catch (e) {}
+  pending = { creds: creds, url: shortUrl(location.href), at: now };
+  // Only hands the background an encrypted PENDING candidate. No save window
+  // opens until a success signal arrives. `top` tells the background whether
+  // this document speaks for the tab (see the page-ready rule there).
+  send({
+    m: 'captureSubmit',
+    u: creds.u,
+    p: creds.p,
+    formUrl: pending.url,
+    top: window.top === window,
+  });
+  watchForSuccess();
 }
-

@@ -239,7 +239,7 @@ export default {
       <p class="totp-note">
         {{
           $t(
-            'When a webpage login succeeds, a confirmation dialog shows the URL, username and password, all editable. Confirm saves it into the database, Cancel drops it, and closing the dialog leaves it in the extension popup for later. Nothing is written until you confirm.'
+            'When a webpage login succeeds, a confirmation dialog shows the URL, username, password and group, all editable. Confirm saves it into the database, Cancel drops it, and closing the dialog leaves it in the extension popup for later. Nothing is written until you confirm.'
           )
         }}
       </p>

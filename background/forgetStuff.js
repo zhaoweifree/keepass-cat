@@ -195,7 +195,9 @@ export function createForgetStuff(deps) {
               default:
                 if (key.indexOf('password') >= 0) {
                   forgetPassword().then(function () {
-                    pushNotification(i18n.t('Remember password expired'), 'expiration');
+                    // The user sees the vault lock, not the cached-key expiry
+                    // that caused it. Name the state they must act on.
+                    pushNotification(i18n.t('Keepass Cat is locked'), 'expiration');
                   });
                 } else {
                   console.error("I don't know what to do with key", key);

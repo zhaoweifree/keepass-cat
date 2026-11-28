@@ -1,10 +1,11 @@
 /*
  * Portable smoke test for the extracted login-capture queue.
  *
- * Submits a login on a local page and asserts the CURRENT v1.6.0 behaviour:
- * a standalone save window opens immediately, its fields carry the captured
- * values, no overlay is injected into the page, and the background badge /
- * encrypted queue follow the same item. No vault, Python or fixed Windows path.
+ * Submits a login on a local page and asserts the CURRENT v1.6.1 behaviour:
+ * clicking the username field or a privacy checkbox never creates a capture;
+ * the save window opens only AFTER the login navigates away; its fields carry
+ * the captured values, no overlay is injected into the page, and the badge /
+ * encrypted queue follow the same item. No vault, Python or fixed path.
  */
 const { chromium } = require('playwright-core');
 const http = require('node:http');
@@ -21,6 +22,7 @@ const loginPage = `<!doctype html><html><body><h3>Sign in</h3>
 <form action="/welcome" method="get">
   <input id="u" type="text" name="username" autocomplete="username">
   <input id="p" type="password" name="password" autocomplete="current-password">
+  <label><input id="agree" type="checkbox"> I agree to the privacy policy</label>
   <button id="go" type="submit">Log in</button>
 </form></body></html>`;
 const welcomePage = `<!doctype html><html><body><h3>Welcome</h3><p>No form.</p></body></html>`;
@@ -66,6 +68,22 @@ function check(name, ok, detail) {
     await page.fill('#u', USER);
     await page.fill('#p', PASS);
 
+    // Neither re-clicking the username nor ticking a privacy checkbox is a
+    // submit. Both used to trigger a save prompt because the click walk
+    // reached the `<form class="login-form">` container.
+    await page.click('#u');
+    await page.check('#agree');
+    await page.waitForTimeout(1200);
+    let premature = context.pages().find((p) => p.url().includes('captureSave')) || null;
+    let earlyQueue = await sw.evaluate(
+      () => new Promise((r) => chrome.storage.session.get('capture.queue', r))
+    );
+    check(
+      'clicking username / privacy checkbox does not capture',
+      !premature && !earlyQueue['capture.queue'],
+      (premature ? 'window opened' : 'no window') + ', queue=' + typeof earlyQueue['capture.queue']
+    );
+
     const started = Date.now();
     await page.click('#go');
     // Poll context.pages(): a popup window is a new target, but event timing
@@ -83,18 +101,56 @@ function check(name, ok, detail) {
       console.log('[diag] pages=' + context.pages().map((p) => p.url()).join(' | '));
       console.log('[diag] queue=' + typeof session['capture.queue']);
     }
-    check('save window opens immediately after submit', !!win, win ? win.url() : 'no captureSave page');
-    check('no success-detection delay (<5s)', openMs < 5000, openMs + 'ms');
+    check('save window opens after successful login', !!win, win ? win.url() : 'no captureSave page');
+    check('success prompt is prompt (<5s after submit)', openMs < 5000, openMs + 'ms');
     if (!win) throw new Error('save window did not open');
+
+    // Edge can close a newly opened popup-type window when focus changes.
+    // Re-find it before reading its DOM so a stolen focus is not a test failure.
+    async function liveSaveWindow() {
+      for (let i = 0; i < 20; i++) {
+        const found = context.pages().find((p) => p.url().includes('captureSave') && !p.isClosed());
+        if (found) {
+          try { await found.bringToFront(); } catch (e) {}
+          return found;
+        }
+        await page.waitForTimeout(250);
+      }
+      return null;
+    }
+    win = (await liveSaveWindow()) || win;
+    if (win.isClosed()) win = await liveSaveWindow();
+    if (!win || win.isClosed()) throw new Error('save window closed before it could be inspected');
 
     // No vault is configured here, so the window stops at its locked card:
     // it still shows the captured site/username and asks for the master password.
-    await win.waitForSelector('.sc-site', { timeout: 15000 });
-    const site = (await win.textContent('.sc-site')) || '';
-    const user = (await win.textContent('.sc-user').catch(() => '')) || '';
+    // Edge sometimes closes a popup-type window on focus changes; retry with a
+    // freshly found window before reporting a product failure.
+    let site = '';
+    let user = '';
+    let hasPw = false;
+    let unlockLabel = '';
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        if (!win || win.isClosed()) win = await liveSaveWindow();
+        if (!win || win.isClosed()) throw new Error('save window closed');
+        await win.bringToFront();
+        await win.waitForSelector('.sc-site', { timeout: 5000 });
+        site = (await win.textContent('.sc-site')) || '';
+        user = (await win.textContent('.sc-user').catch(() => '')) || '';
+        hasPw = !!(await win.$('input[type="password"]'));
+        unlockLabel = ((await win.textContent('.sc-panel .sc-actions .sc-btn.is-primary')) || '').trim();
+        if (site.includes('127.0.0.1')) break;
+      } catch (e) {
+        if (attempt === 4) console.log('[diag] save window inspect: ' + (e && e.message));
+        await page.waitForTimeout(300);
+        win = await liveSaveWindow();
+      }
+    }
     check('captured site shown in save window', site.includes('127.0.0.1'), site);
     check('captured username shown in save window', user.includes(USER), user);
-    check('locked save window asks for master password', !!(await win.$('input[type="password"]')));
+    check('locked save window asks for master password', hasPw);
+    check('locked button says Unlock, not Unlock and save', /^(解锁|Unlock)$/.test(unlockLabel), unlockLabel);
 
     const injected = await page.evaluate(() => ({
       dialog: !!document.getElementById('__keepass-cat-save-dialog'),
@@ -119,9 +175,14 @@ function check(name, ok, detail) {
     check('queue stored as encrypted session blob', typeof session['capture.queue'] === 'string');
 
     // Extension pages have chrome.runtime; a normal web page does not.
-    await win.evaluate(
-      () => new Promise((r) => chrome.runtime.sendMessage({ m: 'refreshBadge' }, r))
-    );
+    try {
+      if (!win || win.isClosed()) win = await liveSaveWindow();
+      if (win && !win.isClosed()) {
+        await win.evaluate(
+          () => new Promise((r) => chrome.runtime.sendMessage({ m: 'refreshBadge' }, r))
+        );
+      }
+    } catch (e) {}
     await win.waitForTimeout(300);
     const badgeAfter = await sw.evaluate(
       () => new Promise((r) => chrome.action.getBadgeText({}, (t) => r(t || '')))

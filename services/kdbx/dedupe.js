@@ -4,6 +4,7 @@
  * normalisation as the capture flow so identical logins compare equal.
  */
 import * as Base64 from 'base64-arraybuffer';
+import { loginUrlRank } from '../../src/lib/matchLevel.js';
 import { kdbxFieldText } from './fieldMapping.js';
 import { convertArrayToUUID } from './parsing.js';
 
@@ -77,32 +78,52 @@ export function createDedupeMethods(ctx) {
   };
 
   /*
-   * Finds the saved entry a just-submitted login belongs to: same normalised
-   * URL and username. The save window uses this to choose between "already
-   * saved", "update the password" and "save as new". Bin entries never match.
+   * Finds the saved entry a just-submitted login belongs to: same username on
+   * the same SITE. URLs are ranked instead of compared as strings, so a login
+   * saved for https://www.smzdm.com/ still matches the form at
+   * https://zhiyou.smzdm.com/user/login/ — exact comparison used to offer an
+   * already-saved password for saving again. The save window uses this to
+   * choose between "already saved", "update the password" and "save as new".
+   * Bin entries never match.
    */
   my.findMatchingEntry = function (url, userName, password) {
     return ctx.ensureDbLoaded().then(function () {
-      var targetUrl = normalizeLoginUrl(url);
       var targetUser = String(userName == null ? '' : userName).trim();
-      if (!targetUrl && !targetUser) return null;
-      var found = null;
+      var wantedPassword = String(password == null ? '' : password);
+      if (!String(url == null ? '' : url).trim() && !targetUser) return null;
+      var closest = null;
+      var closestRank = 0;
+      var saved = null;
+      var savedRank = 0;
       function walk(group, path) {
-        if (found) return;
         var name = (group && group.name) || '';
         var groupPath = path ? path + '/' + name : name;
         (group.entries || []).forEach(function (e) {
-          if (found || !e.uuid || e.uuid.empty) return;
+          if (!e.uuid || e.uuid.empty) return;
           if (ctx.isInRecycleBin(e)) return;
-          if (normalizeLoginUrl(kdbxFieldText(e, 'URL')) !== targetUrl) return;
+          var rank = loginUrlRank(url, kdbxFieldText(e, 'URL'));
+          if (!rank) return;
           if (String(kdbxFieldText(e, 'UserName')).trim() !== targetUser) return;
-          found = {
+          var found = {
             id: convertArrayToUUID(Base64.decode(e.uuid.id)),
             title: kdbxFieldText(e, 'Title'),
             groupPath: groupPath,
-            passwordMatches:
-              kdbxFieldText(e, 'Password') === String(password == null ? '' : password),
+            passwordMatches: kdbxFieldText(e, 'Password') === wantedPassword,
           };
+          // A matching password means the login is already saved, whatever
+          // else the site holds. Otherwise keep the closest match so an update
+          // lands on the right entry.
+          if (found.passwordMatches) {
+            if (rank > savedRank) {
+              saved = found;
+              savedRank = rank;
+            }
+            return;
+          }
+          if (rank > closestRank) {
+            closest = found;
+            closestRank = rank;
+          }
         });
         (group.groups || []).forEach(function (sub) {
           walk(sub, groupPath);
@@ -111,7 +132,7 @@ export function createDedupeMethods(ctx) {
       ctx.getDb().groups.forEach(function (g) {
         walk(g, '');
       });
-      return found;
+      return saved || closest;
     });
   };
 

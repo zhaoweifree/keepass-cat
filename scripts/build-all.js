@@ -9,8 +9,11 @@ fs.removeSync('extension/dist');
 fs.removeSync('extension/manifest.json');
 fs.removeSync('build');
 
-console.log('Building shared web/background/content (browser-agnostic)...');
+console.log('Building shared web/background/agent/content (browser-agnostic)...');
 run('npx vite build --config vite.config.background.mts');
+// The offscreen unlock agent is a separate classic-script bundle. Without it
+// unlockagent.html references a missing file and every in-page unlock fails.
+run('npx vite build --config vite.config.agent.mts');
 run('npx vite build --config vite.config.content.mts');
 run('npx vite build'); // web (popup/options)
 

@@ -285,8 +285,51 @@ function Background(protectedMemory, localMemory, settings) {
      * Login capture. The queue module owns the encrypted records, the prompt
      * window and all five message names; this is only the router.
      */
+    /*
+     * A fresh document reported itself with no password field on it. That is
+     * the confirmation for logins that render their result at the SAME url
+     * (classic POST): the background cannot tell those from a refresh by URL,
+     * and the content script that watched the form died with the old document.
+     */
+    if (message.m == 'capturePageReady') {
+      var readyTab = sender && sender.tab;
+      if (readyTab) {
+        // Remember it: the captureSubmit of the page that just died can still
+        // be in flight, and the candidate would otherwise be stranded.
+        recentPageReady[readyTab.id] = { url: message.url, at: Date.now() };
+        captureQueue.confirmLogin(readyTab.id, message.url, 'page-ready');
+      }
+      sendResponse({ ok: true });
+      return;
+    }
     if (message.m == 'captureSubmit') {
-      captureQueue.submit(message, sender);
+      captureQueue.submit(message, sender).then(function () {
+        // The form navigation can commit before this message is handled.
+        // Replay the recent navigation so the candidate is not stranded.
+        var tabId = sender && sender.tab && sender.tab.id;
+        var nav = recentLoginNavigation[tabId];
+        if (nav && Date.now() - nav.at < 3000) {
+          captureQueue.confirmLogin(tabId, nav.url, 'navigation');
+        }
+        var ready = recentPageReady[tabId];
+        if (ready && Date.now() - ready.at < 3000) {
+          captureQueue.confirmLogin(tabId, ready.url, 'page-ready');
+        }
+      });
+      sendResponse({ ok: true });
+      return;
+    }
+    // The page confirms a login only after it has really succeeded: URL change,
+    // SPA form gone, or a pagehide on a navigation the background can verify.
+    if (message.m == 'captureSuccess') {
+      var successTab = sender && sender.tab;
+      if (successTab) captureQueue.confirmLogin(successTab.id, message.url, message.reason);
+      sendResponse({ ok: true });
+      return;
+    }
+    if (message.m == 'captureFailure') {
+      var failedTab = sender && sender.tab;
+      if (failedTab) captureQueue.dropCandidate(failedTab.id);
       sendResponse({ ok: true });
       return;
     }
@@ -604,6 +647,8 @@ function Background(protectedMemory, localMemory, settings) {
               cancelButton: i18n.t('Cancel'),
               unlocking: i18n.t('Unlocking database...'),
               unlockError: i18n.t('Wrong master password.'),
+              unlockNoDatabase: i18n.t('No database is configured. Choose one in the extension first.'),
+              unlockGenericError: i18n.t('Could not unlock here. Try again from the extension popup.'),
             },
             // A locked vault never auto-fills: the password stays locked.
             autoFill: !!autoFill && !snapshot.locked,
@@ -626,21 +671,43 @@ function Background(protectedMemory, localMemory, settings) {
       var userName = decryptProtectedField(entry, 'userName');
 
       if (snapshot.locked) {
-        // Locked: the username fills right away. The password waits for the
-        // master password, which the page asks for itself (the in-page dialog)
-        // — opening the extension popup here was both slower and took the
-        // user out of the page they were working on.
-        protectedMemory
-          .setData('pendingFill', {
-            tabId: tab.id,
-            entryId: entry.id,
-            url: pageUrls[0] || '',
-            at: Date.now(),
+        /*
+         * The session mirror can be gone while the vault is still unlocked
+         * (service-worker restart, tab wake-up after a long idle). Before
+         * asking for a password the user already gave, try the remembered
+         * key — the same silent unlock the popup uses. The offscreen agent
+         * owns that path; no password ever crosses the content-script boundary.
+         */
+        return settings
+          .getCurrentDatabaseUsage()
+          .then(function (usage) {
+            return usage && usage.passwordKey ? silentUnlockAndFill(tab, entry, userName) : false;
           })
-          .catch(function () {});
-        return performAutofill(tab.id, userName, '', true).then(function () {
-          sendResponse({ ok: true, lockedOnly: true });
-        });
+          .catch(function () {
+            return false;
+          })
+          .then(function (unlocked) {
+            if (unlocked) {
+              sendResponse({ ok: true });
+              return;
+            }
+            // Truly locked: the username fills right away, the password waits
+            // for the master password asked for by the in-page dialog.
+            return protectedMemory
+              .setData('pendingFill', {
+                tabId: tab.id,
+                entryId: entry.id,
+                url: pageUrls[0] || '',
+                at: Date.now(),
+              })
+              .catch(function () {})
+              .then(function () {
+                return performAutofill(tab.id, userName, '', true);
+              })
+              .then(function () {
+                sendResponse({ ok: true, lockedOnly: true });
+              });
+          });
       }
 
       var password = decryptProtectedField(entry, 'password');
@@ -659,6 +726,33 @@ function Background(protectedMemory, localMemory, settings) {
         }
       );
     });
+  }
+
+  /*
+   * Restore the unlocked state from the remembered master key and fill in one
+   * step. Returns false whenever the key is absent or the agent cannot help,
+   * so the caller can fall back to the in-page password prompt.
+   */
+  function silentUnlockAndFill(tab, entry, fallbackUser) {
+    return ensureUnlockAgent()
+      .then(function () {
+        return chrome.runtime.sendMessage({ m: 'agentUnlock', silent: true, entryId: entry.id });
+      })
+      .then(function (res) {
+        if (!res || !res.ok) return false;
+        protectedMemory.clearData('pendingFill').catch(function () {});
+        return performAutofill(
+          tab.id,
+          res.username || fallbackUser || '',
+          res.password || '',
+          true
+        ).then(function () {
+          return true;
+        });
+      })
+      .catch(function () {
+        return false;
+      });
   }
 
   if (message.m == 'autofill') {
@@ -873,6 +967,35 @@ function Background(protectedMemory, localMemory, settings) {
   chrome.tabs.onRemoved.addListener(function (tabId) {
     captureQueue.onTabRemoved(tabId);
   });
+
+  /*
+   * A full navigation destroys the content script before it can report
+   * success. The browser's own navigation events are the authoritative
+   * confirmation: a candidate is only promoted when the tab actually leaves
+   * the login URL. Same-URL navigations (a refresh, a POST back to /login)
+   * are ignored; the SPA case is confirmed by the page itself.
+   */
+  var recentLoginNavigation = {};
+  /*
+   * Same replay idea for the fresh-document hint: the new page can announce
+   * itself before the submitting page's captureSubmit has been stored.
+   */
+  var recentPageReady = {};
+  function onLoginNavigation(details) {
+    if (!details || typeof details.tabId !== 'number') return;
+    // Only the tab's own document confirms a login. A login widget reloading
+    // its own iframe (smzdm.com's modal re-runs a captcha this way) is not a
+    // success, and it used to open a save window for a login that failed.
+    if (typeof details.frameId === 'number' && details.frameId !== 0) return;
+    recentLoginNavigation[details.tabId] = { url: details.url, at: Date.now() };
+    captureQueue.confirmLogin(details.tabId, details.url, 'navigation');
+  }
+  if (chrome.webNavigation && chrome.webNavigation.onCommitted) {
+    chrome.webNavigation.onCommitted.addListener(onLoginNavigation);
+  }
+  if (chrome.webNavigation && chrome.webNavigation.onHistoryStateUpdated) {
+    chrome.webNavigation.onHistoryStateUpdated.addListener(onLoginNavigation);
+  }
 
   /*
    * The offscreen unlock agent: a real extension page that can parse kdbx

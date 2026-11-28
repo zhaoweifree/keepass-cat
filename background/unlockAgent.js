@@ -62,13 +62,25 @@ import { LocalFileManager } from '$services/localFileManager.js';
     return '';
   }
 
-  function agentUnlock(password, entryId) {
+  /*
+   * `silent` uses the already-remembered master key instead of a typed one.
+   * It is the offscreen equivalent of the popup's unlockSilently(): after a
+   * service-worker restart the session entry mirror is gone even though the
+   * vault is still unlocked, and an inline fill must not ask for a password
+   * the user has already given.
+   */
+  function agentUnlock(password, entryId, silent) {
+    var rememberedKey = null;
     return settings
       .getCurrentDatabaseUsage()
       .catch(function () {
         return null;
       })
       .then(function (usage) {
+        if (silent) {
+          rememberedKey = usage && usage.passwordKey;
+          if (!rememberedKey) throw new Error('no-cached-key');
+        }
         var keyFile = null;
         if (usage && usage.keyFileName) {
           return settings
@@ -91,14 +103,15 @@ import { LocalFileManager } from '$services/localFileManager.js';
       })
       .then(function (keyFile) {
         var bufferPromise = keepassService.getChosenDatabaseFile();
-        return keepassService
-          .getMasterKey(bufferPromise, password, keyFile)
-          .then(function (key) {
-            return keepassService.getDecryptedData(bufferPromise, key).then(function (dec) {
-              if (!dec) throw new Error('invalid');
-              return { key: key, entries: (dec && dec.entries) || [] };
-            });
+        var keyPromise = rememberedKey
+          ? Promise.resolve(rememberedKey)
+          : keepassService.getMasterKey(bufferPromise, password, keyFile);
+        return keyPromise.then(function (key) {
+          return keepassService.getDecryptedData(bufferPromise, key).then(function (dec) {
+            if (!dec) throw new Error('invalid');
+            return { key: key, entries: (dec && dec.entries) || [] };
           });
+        });
       })
       .then(function (result) {
         // Cache the key per the auto-lock setting 鈥?the same write the save
@@ -147,7 +160,7 @@ import { LocalFileManager } from '$services/localFileManager.js';
     if (!message) return;
 
     if (message.m === 'agentUnlock') {
-      agentUnlock(String(message.password || ''), message.entryId)
+      agentUnlock(String(message.password || ''), message.entryId, !!message.silent)
         .then(function (fields) {
           sendResponse({ ok: true, username: fields.username, password: fields.password });
         })

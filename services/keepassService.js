@@ -131,6 +131,54 @@ function KeepassService(keepassHeader, settings, passwordFileStoreRegistry, keep
     return findGroup(_db.groups, String(uuidOrName));
   }
 
+  /*
+   * Group UUIDs stringify as base64 (e.g. "AAAAAAAAAAAAAAAAAAAAAA=="). A stale
+   * UUID from the editor must never be turned into a literal group named after
+   * that base64 blob when the group has since been deleted.
+   */
+  function looksLikeGroupUuid(value) {
+    return /^[A-Za-z0-9+/]{20,}={0,2}$/.test(String(value)) && String(value).length >= 22;
+  }
+
+  /*
+   * Resolve a slash-separated group path and create any missing level. The
+   * save-capture window offers "New group..." as `Social/Mail`; addEntry used
+   * to hand that string to the legacy name lookup, find nothing and silently
+   * write into the default group.
+   */
+  function ensureGroupPath(path) {
+    var segments = String(path)
+      .split('/')
+      .map(function (part) {
+        return part.trim();
+      })
+      .filter(Boolean);
+    if (!segments.length) return null;
+    var parent = _db.getDefaultGroup();
+    var group = null;
+    segments.forEach(function (segment) {
+      var children = parent.groups || [];
+      group = children.filter(function (child) {
+        return child.name === segment;
+      })[0] || _db.createGroup(parent, segment);
+      parent = group;
+    });
+    return group;
+  }
+
+  /* UI group reference: UUID, legacy name, or a slash path to create. */
+  function resolveOrCreateGroup(reference) {
+    if (reference === null || reference === undefined) return _db.getDefaultGroup();
+    var value = String(reference).trim();
+    if (!value) return _db.getDefaultGroup();
+    var byUuid = findGroupByUuid(value);
+    if (byUuid) return byUuid;
+    var byName = findGroup(_db.groups, value);
+    if (byName) return byName;
+    if (looksLikeGroupUuid(value)) return _db.getDefaultGroup();
+    return ensureGroupPath(value) || _db.getDefaultGroup();
+  }
+
   /* Raw kdbxweb entry by the extension's UUID string. */
   function findKdbxEntryById(id) {
     function findInGroup(group) {
@@ -617,8 +665,8 @@ function KeepassService(keepassHeader, settings, passwordFileStoreRegistry, keep
   my.addEntry = function (uuidOrGroupName, fields, customFields, expiry) {
     customFields = customFields || [];
     return my.ensureDbLoaded().then(function () {
-      // UUID first (new callers), then the legacy name fallback.
-      var group = resolveGroup(uuidOrGroupName) || _db.getDefaultGroup();
+      // UUID first (new callers), then the legacy name / slash-path fallback.
+      var group = resolveOrCreateGroup(uuidOrGroupName);
       var entry = _db.createEntry(group);
       for (var key in fields) {
         if (!fields[key]) continue;

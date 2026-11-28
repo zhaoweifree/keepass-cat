@@ -268,6 +268,8 @@ const zhCN: Record<string, string> = {
   // ===== Notifications =====
   'Clipboard cleared': '剪贴板已清除',
   'Remember password expired': '记住密码已过期',
+  'Keepass Cat is locked': 'Keepass Cat 已锁定',
+  'This login is already saved.': '该登录已保存，无需重复保存。',
   ' copied to clipboard. Clipboard will clear in {0}.': '已复制到剪贴板，将在 {0} 后清除。',
   ' copied to clipboard.': '已复制到剪贴板。',
   'Enable clipboard expiration clearing': '启用过期清空剪贴板',
@@ -432,9 +434,9 @@ const zhCN: Record<string, string> = {
   // ===== Save login prompt =====
   'Save login prompt': '登录后提示保存密码',
   'Prompt to save the password after a successful login': '登录成功后提示保存密码',
-  'When a webpage login succeeds, Keepass Cat shows a small bar offering to save the username and password. Nothing is written until you click Save in that bar.': '检测到网页登录成功后，扩展图标上会出现橙色角标计数，打开扩展即可在列表中逐条查看捕获的账号密码，点击「保存」写入密码库或「取消」丢弃。未处理前不会写入任何数据。',
-  'When a webpage login succeeds, the extension icon shows an orange count; opening the popup lists each captured login (site, username, password) with Save and Cancel buttons. Several sites stack up. Nothing is written until you click Save.': '网页登录成功后，扩展图标显示橙色角标计数；打开扩展即可逐条查看捕获的登录信息（网站、账号、密码），每条可点「保存」或「取消」。多个网站的记录会累加保留，互不顶替。未点保存前不写入任何数据。',
-  'When a webpage login succeeds, a confirmation dialog shows the URL, username and password, all editable. Confirm saves it into the database, Cancel drops it, and closing the dialog leaves it in the extension popup for later. Nothing is written until you confirm.': '网页登录成功后会弹出确认框，显示网址、账号和密码，均可编辑。点「确认保存」即写入密码库，「取消」则丢弃，点 × 关闭则保留在扩展弹窗中稍后处理。未点确认前不写入任何数据。',
+  'When a webpage login succeeds, Keepass Cat shows a small bar offering to save the username and password. Nothing is written until you click View and confirm in the editor.': '检测到网页登录成功后，扩展图标上会出现橙色角标计数，打开扩展即可在列表中逐条查看捕获的账号密码，点击「查看」编辑后确认写入，或点「取消」丢弃。未处理前不会写入任何数据。',
+  'When a webpage login succeeds, the extension icon shows an orange count; opening the popup lists each captured login with View and Cancel buttons. Several sites stack up. Nothing is written until you confirm in the editor.': '网页登录成功后，扩展图标显示橙色角标计数；打开扩展即可逐条查看待处理记录，每条可点「查看」编辑或「取消」丢弃。多个网站的记录会累加保留，互不顶替。未在编辑框确认前不写入任何数据。',
+  'When a webpage login succeeds, a confirmation dialog shows the URL, username, password and group, all editable. Confirm saves it into the database, Cancel drops it, and closing the dialog leaves it in the extension popup for later. Nothing is written until you confirm.': '网页登录成功后会弹出确认框，显示网址、账号、密码和分组，均可编辑。点「保存修改」即写入密码库，「取消」则丢弃，点 × 关闭则保留在扩展弹窗中稍后处理。未点确认前不写入任何数据。',
   'Save these logins to your database?': '将以下登录信息保存到密码库？',
   'Save password to Keepass Cat?': '保存密码到 Keepass Cat？',
   'Confirm save': '确认保存',
@@ -445,6 +447,10 @@ const zhCN: Record<string, string> = {
   'Default group': '默认分组',
   'New group...': '新建分组...',
   'e.g. Social/Mail — levels separated by /': '例如：社交/邮箱，用 / 分隔多级分组',
+  'View': '查看',
+  'Edit login': '编辑登录',
+  'Unlock your database to edit this login.': '解锁密码库后编辑此登录信息。',
+  'Save changes': '保存修改',
   // ===== Manage passwords =====
   'Manage Passwords': '密码管理',
   'Manage passwords': '密码管理',
@@ -547,6 +553,8 @@ const zhCN: Record<string, string> = {
   'Enter the master password to fill the password field.': '输入主密码后将填充该账号的密码。',
   'Unlock and fill': '解锁并填充',
   'Wrong master password.': '主密码错误。',
+  'No database is configured. Choose one in the extension first.': '尚未配置密码库，请先在扩展中选择数据库。',
+  'Could not unlock here. Try again from the extension popup.': '无法在此处解锁，请在扩展弹窗中重试。',
 };
 
 export default zhCN;

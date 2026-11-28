@@ -231,7 +231,17 @@ export function showPasswordPrompt(options) {
         return;
       }
       setBusy(false);
-      err.textContent = labels.unlockError || 'Wrong master password.';
+      // A missing unlock-agent bundle, an unconfigured database or a failed
+      // file read are NOT a wrong password. Show the real reason so the user
+      // does not keep retyping a correct master password.
+      var reason = String((res && res.error) || '');
+      var message =
+        /providerKey|No database|no-cached-key|file manager|database file/i.test(reason)
+          ? labels.unlockNoDatabase || 'No database is configured. Choose one in the extension first.'
+          : /invalid|password|kdbx|keyfile|decrypt/i.test(reason)
+            ? labels.unlockError || 'Wrong master password.'
+            : labels.unlockGenericError || 'Could not unlock here. Try again from the extension popup.';
+      err.textContent = message;
       // Mirrored on the host (outside the closed shadow root) so automated
       // tests can observe the state without a page-side handle to the input.
       host.setAttribute('data-keepass-cat-error', err.textContent);

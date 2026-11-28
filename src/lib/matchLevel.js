@@ -34,6 +34,53 @@ export function setIgnoreExpired(value) {
 // Reads the entry's own expiry rather than the is_expired snapshot taken when the
 // database was unlocked, which goes stale if an entry expires while it stays open.
 
+function safeParse(raw) {
+  try {
+    if (!/^https?:\/\//i.test(raw)) raw = 'http://' + raw;
+    var u = new URL(raw);
+    return {
+      href: u.href,
+      origin: u.origin,
+      hostname: u.hostname,
+      domain: registrableDomain(u.hostname),
+      pathname: u.pathname,
+      search: u.search,
+      port: u.port,
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * Whether two login URLs describe the same account, ignoring the path:
+ *   3 = identical URL (after dropping trailing slashes)
+ *   2 = same origin, different path
+ *   1 = same registrable domain and port (a site's own login subdomain)
+ *   0 = unrelated
+ *
+ * Capture uses this instead of string equality. A login saved for
+ * https://www.smzdm.com/ is the same credential as the form at
+ * https://zhiyou.smzdm.com/user/login/, and the old exact comparison is why an
+ * already-saved password was offered for saving again. Levels keep "update the
+ * right entry" sane: the closest match wins.
+ */
+export function loginUrlRank(a, b) {
+  var left = String(a == null ? '' : a).trim();
+  var right = String(b == null ? '' : b).trim();
+  if (!left || !right) return 0;
+  var pa = safeParse(left);
+  var pb = safeParse(right);
+  if (!pa || !pb) return left.toLowerCase() === right.toLowerCase() ? 3 : 0;
+  if (pa.origin === pb.origin) {
+    var ap = (pa.pathname + pa.search).replace(/\/+$/, '');
+    var bp = (pb.pathname + pb.search).replace(/\/+$/, '');
+    return ap === bp ? 3 : 2;
+  }
+  if (pb.domain === pa.domain && pb.domain.indexOf('.') > -1 && pb.port === pa.port) return 1;
+  return 0;
+}
+
 /**
  * Unified URL matching: returns match level 4-1, or 0 for no match.
  * @param {string} pageUrl - current page URL
@@ -44,24 +91,6 @@ export function setIgnoreExpired(value) {
 const matchLevel = (pageUrl, entry) => {
   if (!pageUrl || !entry || !entry.url) return 0;
   if (ignoreExpired && entryIsExpired(entry)) return 0;
-
-  var safeParse = function (raw) {
-    try {
-      if (!/^https?:\/\//i.test(raw)) raw = 'http://' + raw;
-      var u = new URL(raw);
-      return {
-        href: u.href,
-        origin: u.origin,
-        hostname: u.hostname,
-        domain: registrableDomain(u.hostname),
-        pathname: u.pathname,
-        search: u.search,
-        port: u.port,
-      };
-    } catch (e) {
-      return null;
-    }
-  };
 
   // Level 1 source: "regex:" URLs are patterns rather than real URLs, so parse
   // them separately and only consider them after all URL-based levels fail.

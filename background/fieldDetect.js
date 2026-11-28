@@ -18,6 +18,21 @@ function autocompleteTokens(field) {
   return raw.toLowerCase().split(/\s+/).filter(Boolean);
 }
 
+/*
+ * Password inputs that are far too small to be usable. Some sites park a
+ * 32x2 "current-password" input next to the real field so password managers
+ * fill the decoy and never see the login (smzdm.com's login modal does this,
+ * and its real field is marked new-password). Treating the decoy as password
+ * evidence is what kept smzdm logins from being captured at all.
+ */
+var MIN_PASSWORD_WIDTH = 40;
+var MIN_PASSWORD_HEIGHT = 8;
+
+export function isDecoyPasswordField(field) {
+  if ((field.getAttribute('type') || '').toLowerCase() !== 'password') return false;
+  return field.offsetWidth < MIN_PASSWORD_WIDTH || field.offsetHeight < MIN_PASSWORD_HEIGHT;
+}
+
 // A password input the page did NOT mark new-password is a genuine
 // current-password declaration. Its presence means the page really is a
 // change-password/registration shape, so new-password must be honoured. When
@@ -35,6 +50,7 @@ export function hasGenuineCurrentPasswordField(doc) {
     // the form so password managers see a "current password" field; counting it
     // would let the real login input's new-password marking exclude itself.
     if (!isVisible(field)) continue;
+    if (isDecoyPasswordField(field)) continue;
     if (autocompleteTokens(field).indexOf('new-password') >= 0) continue;
     return true;
   }
@@ -59,6 +75,8 @@ function isExcludedField(field) {
   var type = (field.getAttribute('type') || '').toLowerCase();
   if (type === 'search' || type === 'hidden' || type === 'number') return true;
   if (field.disabled || field.readOnly) return true;
+  // A placeholder-sized password input is bait: never fill it, never pair it.
+  if (isDecoyPasswordField(field)) return true;
   var nameId = ((field.getAttribute('name') || '') + ' ' + (field.id || '')).toLowerCase();
   return /search|query|keyword|newsletter|subscribe|comment|message|captcha/.test(nameId);
 }
@@ -89,12 +107,12 @@ export function hasVisibleFillablePasswordField(doc) {
 // username into a password).
 function isCurrentPasswordField(field, doc) {
   var tokens = autocompleteTokens(field);
-  if (tokens.indexOf('current-password') >= 0) return true;
+  if (tokens.indexOf('current-password') >= 0) return !isDecoyPasswordField(field);
   var isPasswordType = (field.getAttribute('type') || '').toLowerCase() === 'password';
   if (tokens.indexOf('new-password') >= 0) {
     return isPasswordType && !hasGenuineCurrentPasswordField(doc);
   }
-  return isPasswordType;
+  return isPasswordType && !isDecoyPasswordField(field);
 }
 
 // Username-ish fields. An autocomplete value that carries no credential token

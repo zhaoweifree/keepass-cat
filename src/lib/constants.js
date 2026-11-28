@@ -19,6 +19,8 @@ export const DAY_MS = 24 * HOUR_MS;
 /* login-capture queue: candidate waits briefly, queued items live half an hour */
 export const CAPTURE_CANDIDATE_TTL_MS = 5 * MINUTE_MS;
 export const CAPTURE_QUEUE_TTL_MS = 30 * MINUTE_MS;
+/* a fresh page may only confirm a submit this recent (login redirect window) */
+export const CAPTURE_PAGE_READY_TTL_MS = 90 * SECOND_MS;
 
 /* popup edit draft + the background's copy of the same TTL (was duplicated) */
 export const RESUME_TTL_MS = 30 * MINUTE_MS;

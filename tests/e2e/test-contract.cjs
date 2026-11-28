@@ -48,8 +48,9 @@ const backgroundSources = all([
   'background/forgetStuff.js',
 ]);
 const messages = [
-  'showMessage', 'extAccessGroups', 'captureSubmit', 'captureConfirm',
-  'captureCancel', 'captureRemove', 'captureGetItem', 'consumePendingFill',
+  'showMessage', 'extAccessGroups', 'captureSubmit', 'captureSuccess',
+  'captureFailure', 'captureConfirm', 'captureCancel', 'captureRemove',
+  'captureGetItem', 'capturePageReady', 'consumePendingFill',
   'lockedSiteMatches', '__storageOp', 'refreshBadge', 'pageUnlockFill',
   'requestPermission', 'inlineMatches', 'inlineFill', 'autofill',
   'fillTotp', 'uploadDatabase',
@@ -83,6 +84,161 @@ const leaked = duplicated
   .filter(([rel, re]) => re.test(read(rel)))
   .map(([rel]) => rel);
 check('no reintroduced magic timing values', leaked.length === 0, leaked.join(','));
+
+// Fixes for the four reported UI/capture issues.
+const forget = read('background/forgetStuff.js');
+check(
+  'lock notification names the locked state',
+  forget.includes("i18n.t('Keepass Cat is locked')") &&
+    !forget.includes("i18n.t('Remember password expired')")
+);
+const zh = read('src/locales/zh-CN.ts');
+check(
+  'zh-CN locked notification text',
+  zh.includes("'Keepass Cat is locked': 'Keepass Cat 已锁定'") &&
+    zh.includes("'View': '查看'") &&
+    zh.includes("'Save changes': '保存修改'")
+);
+const saveCapture = read('src/components/SaveCapture.vue');
+check(
+  'locked capture window button is Unlock only',
+  /unlocking \? \$t\('Unlocking database\.\.\.'\) : \$t\('Unlock'\)/.test(saveCapture)
+);
+const savePrompts = read('src/components/SavePrompts.vue');
+check(
+  'queued logins use View/Cancel and an editable dialog',
+  savePrompts.includes("@click=\"openEditor(item)\"") &&
+    savePrompts.includes("$t('View')") &&
+    ['editForm.url', 'editForm.username', 'editForm.password', 'editGroupChoice'].every((field) =>
+      savePrompts.includes('v-model="' + field + '"')
+    ) &&
+    savePrompts.includes("@click=\"saveEditor\"")
+);
+const service = read('services/keepassService.js');
+check(
+  'new group paths are created on addEntry',
+  /function ensureGroupPath\(/.test(service) &&
+    /function resolveOrCreateGroup\(/.test(service) &&
+    /resolveOrCreateGroup\(uuidOrGroupName\)/.test(service)
+);
+const capture = read('background/capture.js');
+check(
+  'capture only uses real submit controls',
+  /function isSubmitControl\(/.test(capture) &&
+    !/function isSubmitLike\(/.test(capture) &&
+    /tag === 'form' \|\| tag === 'label'/.test(capture) &&
+    /login_submit/.test(capture) &&
+    /isPasswordToggle\(cur\)/.test(capture)
+);
+check(
+  'capture waits for login success',
+  /captureSuccess/.test(capture) &&
+    /captureFailure/.test(capture) &&
+    /pageSignalsSuccess\(/.test(capture) &&
+    /pageSignalsFailure\(/.test(capture) &&
+    /WATCH_MS/.test(capture)
+);
+const queue = read('background/captureQueue.js');
+check(
+  'pending candidate is not promoted until confirmed',
+  /function confirmLogin\(/.test(queue) &&
+    /function dropCandidate\(/.test(queue) &&
+    !/setData\(CAPTURE_CANDIDATE_KEY, candidate\)\s*\.then\(function \(\) \{\s*return promptNow/.test(queue)
+);
+check(
+  'navigation events confirm only same-site URL changes',
+  backgroundSources.includes('webNavigation.onCommitted') &&
+    /function site\(host\)/.test(queue)
+);
+
+// The in-page unlock agent is a separate classic-script bundle. Missing it was
+// the reason a correct master password was reported as "Wrong master password".
+const pkg = JSON.parse(read('package.json'));
+const buildAll = read('scripts/build-all.js');
+check(
+  'offscreen unlock agent is built',
+  /build:agent/.test(pkg.scripts.build) &&
+    /build:agent/.test(pkg.scripts['build:ff']) &&
+    typeof pkg.scripts['build:agent'] === 'string' &&
+    /vite\.config\.agent\.mts/.test(buildAll)
+);
+check(
+  'silent unlock restores the session mirror',
+  /silent: true/.test(backgroundSources) &&
+    /function silentUnlockAndFill\(/.test(backgroundSources) &&
+    /function agentUnlock\(password, entryId, silent\)/.test(read('background/unlockAgent.js'))
+);
+const prompt = read('background/passwordPrompt.js');
+check(
+  'unlock failures are not all reported as a wrong password',
+  /unlockNoDatabase/.test(prompt) &&
+    /unlockGenericError/.test(prompt) &&
+    /providerKey/.test(prompt) &&
+    zh.includes("'No database is configured. Choose one in the extension first.'")
+);
+
+/* --- login capture: success detection must not require rare signals --- */
+check(
+  'a fresh page confirms a same-URL login (capturePageReady)',
+  /capturePageReady/.test(capture) &&
+    /reason === 'page-ready'/.test(queue) &&
+    /CAPTURE_PAGE_READY_TTL_MS/.test(queue)
+);
+check(
+  'form disappearance alone counts as success',
+  /if \(!visible\.length\) return true;/.test(capture) &&
+    !/No filled password left: either the form was replaced/.test(capture)
+);
+check(
+  'a failed queue write still opens the save window',
+  /memoryItems\[item\.id\] = item;/.test(queue) &&
+    /memoryItems\[wantId\]/.test(queue) &&
+    /queue write failed/.test(queue)
+);
+/*
+ * The duplicate branch must be fully silent. Scope it by slicing from the
+ * `passwordMatches` test up to `var sameAccount`, which ends that branch.
+ */
+const dupStart = queue.indexOf('match && match.passwordMatches');
+const dupEnd = queue.indexOf('var sameAccount', dupStart);
+const dupBranch = dupStart >= 0 && dupEnd > dupStart ? queue.slice(dupStart, dupEnd) : '';
+check(
+  'an already-saved login stays silent (no window, no toast)',
+  dupBranch.length > 0 &&
+    /return 'duplicate';/.test(dupBranch) &&
+    !/pushNotification/.test(dupBranch) &&
+    !/openCaptureWindow|openCapturePopup/.test(dupBranch)
+);
+
+/* --- login capture: duplicate / update decisions compare SITES --- */
+const fieldDetect = read('background/fieldDetect.js');
+const matchLevel = read('src/lib/matchLevel.js');
+const dedupe = read('services/kdbx/dedupe.js');
+check(
+  'an already-saved login is matched by site, not by URL string',
+  /export function loginUrlRank/.test(matchLevel) &&
+    /loginUrlRank\(cand\.url, e\.url\)/.test(queue) &&
+    /loginUrlRank\(url, kdbxFieldText\(e, 'URL'\)\)/.test(dedupe) &&
+    !/normalizeCaptureUrl\(e\.url\) !== targetUrl/.test(queue)
+);
+check(
+  'a changed password still prompts as an update',
+  /passwordMatches/.test(queue) &&
+    /mode: sameAccount \? 'update' : 'save'/.test(queue) &&
+    /saved \|\| closest/.test(dedupe)
+);
+check(
+  'placeholder-sized password inputs are ignored',
+  /function isDecoyPasswordField/.test(fieldDetect) &&
+    /isDecoyPasswordField\(field\)\) return true;/.test(fieldDetect) &&
+    /isDecoyPasswordField\(field\)\) continue;/.test(fieldDetect)
+);
+check(
+  'only the tab document can confirm a login',
+  /window\.top !== window\) return;/.test(capture) &&
+    /details\.frameId !== 0\) return;/.test(backgroundSources) &&
+    /cand\.fromTop/.test(queue)
+);
 
 console.log(failures ? failures + ' FAILURES' : 'ALL PASS');
 process.exit(failures ? 1 : 0);
