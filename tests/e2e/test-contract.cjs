@@ -233,6 +233,38 @@ check(
     /isDecoyPasswordField\(field\)\) return true;/.test(fieldDetect) &&
     /isDecoyPasswordField\(field\)\) continue;/.test(fieldDetect)
 );
+/*
+ * --- two-step logins: account on one page, password on the next -----------
+ * accounts.google.com submits the identifier, navigates to
+ * /signin/challenge/pwd, and that page renders no account field at all.
+ */
+check(
+  'the account step remembers the account instead of prompting',
+  /captureIdentifier/.test(capture) &&
+    /function armIdentifier/.test(capture) &&
+    /if \(!hasVisiblePassword\(\)\) \{/.test(capture) &&
+    /setIdentifier: setIdentifier/.test(queue) &&
+    /CAPTURE_USERNAME_TTL_MS/.test(queue)
+);
+check(
+  'the password step is filed under that account',
+  /takeIdentifier\(tab\.id, url\)/.test(queue) &&
+    /String\(typedUser \|\| rememberedUser \|\| ''\)/.test(queue) &&
+    /function takeIdentifier/.test(queue)
+);
+check(
+  'a federated redirect confirms the login, a same-site auth step does not',
+  /reason === 'navigation' && cand\.fromTop/.test(queue) &&
+    /authStepPath\(url\)/.test(queue) &&
+    /function authStepPath/.test(queue) &&
+    /page-ready at another url, ignored/.test(queue) &&
+    /authStepPath\(cand\.url\)/.test(queue)
+);
+check(
+  'advancing controls (Next / 下一步) arm the account step',
+  /下一步/.test(capture) && /(continue\|next|next\|continue)/.test(capture)
+);
+
 check(
   'only the tab document can confirm a login',
   /window\.top !== window\) return;/.test(capture) &&

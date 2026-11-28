@@ -302,6 +302,12 @@ function Background(protectedMemory, localMemory, settings) {
       sendResponse({ ok: true });
       return;
     }
+    if (message.m == 'captureIdentifier') {
+      // Account step of a two-step login: remembered, never prompted.
+      if (sender && sender.tab) captureQueue.setIdentifier(message, sender);
+      sendResponse({ ok: true });
+      return;
+    }
     if (message.m == 'captureSubmit') {
       captureQueue.submit(message, sender).then(function () {
         // The form navigation can commit before this message is handled.

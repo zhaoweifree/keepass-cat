@@ -19,6 +19,7 @@ import {
   collectFields,
   isFillableField,
   isUsernameCandidate,
+  qualifiesForUsernameOnly,
 } from './fieldDetect.js';
 
 var armed = false;
@@ -29,6 +30,8 @@ var DEDUPE_MS = 8000;
 var lastSentAt = 0;
 var lastSentUser = '';
 var lastSentPassword = '';
+var lastIdentifierAt = 0;
+var lastIdentifier = '';
 
 // Watch budget: a login that never navigates and never hides its form is not
 // a successful login we can recognise. Dropping it is safer than a false
@@ -111,7 +114,13 @@ function onKeyDown(event) {
   var field = event.target;
   if (!field || field.tagName !== 'INPUT') return;
   if (!field.value) return;
-  if ((field.getAttribute('type') || '').toLowerCase() !== 'password') return;
+  var type = (field.getAttribute('type') || '').toLowerCase();
+  if (type !== 'password') {
+    // Enter in the account field of a two-step login (Google's identifier page
+    // has no password input at all). Remember the account; nothing is prompted.
+    if (!hasVisiblePassword()) armIdentifier();
+    return;
+  }
   if (!isFillableField(field, document) || !isVisible(field)) return;
   armCandidate();
 }
@@ -138,8 +147,14 @@ function isPasswordToggle(node) {
   );
 }
 
+/*
+ * Captions that advance a sign-in flow. "Next"/"Continue" are here for the
+ * two-step shape (Google's identifier page: `<button type=button>下一步</button>`
+ * with no form and no password field), where the first click is what tells us
+ * which account is being signed in with.
+ */
 var LOGIN_TEXT =
-  /^(登录|登入|登\s*录|立即登录|确认登录|log\s*in|sign\s*in|submit|continue)$/i;
+  /^(登录|登入|登\s*录|立即登录|确认登录|下一步|下\s*步|继续|确认|log\s*in|sign\s*in|submit|continue|next)$/i;
 
 var SUBMIT_HINT =
   /login_submit|login-submit|signin_submit|sign-in-submit|btn_login|btn-login|login_btn|submit_login|submit-login/;
@@ -250,6 +265,10 @@ function collectCapturedCredentials() {
       }
     }
   }
+  // Password step of a two-step login: the account is only posted, never shown.
+  // The background falls back to the account remembered from the previous step
+  // when even this is empty.
+  if (!username) username = hiddenIdentifier();
 
   return {
     u: String(username || '').slice(0, 512),
@@ -261,6 +280,61 @@ function send(message) {
   try {
     chrome.runtime.sendMessage(message);
   } catch (e) {}
+}
+
+function hasVisiblePassword() {
+  return visiblePasswordInputs().length > 0;
+}
+
+/*
+ * The account being signed in with, on a page that has no password field yet.
+ * Two-step logins (Google's identifier page) ask for the account first, then
+ * render the password step at a new URL: that second document has no visible
+ * account field, so the value has to be remembered across the navigation.
+ */
+function collectIdentifier() {
+  var fields = collectFields(document, window);
+  var candidates = fields.usernameCandidates || [];
+  for (var i = 0; i < candidates.length; i++) {
+    var field = candidates[i];
+    if (!field.value) continue;
+    if (!isVisible(field) || !isFillableField(field, document)) continue;
+    if (!qualifiesForUsernameOnly(field)) continue;
+    return String(field.value).trim().slice(0, 512);
+  }
+  return '';
+}
+
+/*
+ * The account a page keeps in a hidden field. Google's password step does not
+ * re-render the identifier as a visible input, and some sites only post it.
+ * Only an email-shaped value qualifies: a hidden "user id"/"login" field
+ * usually carries an opaque token, which must never become a username.
+ */
+function hiddenIdentifier() {
+  var inputs = Array.from(document.getElementsByTagName('INPUT'));
+  for (var i = 0; i < inputs.length; i++) {
+    var field = inputs[i];
+    if ((field.getAttribute('type') || '').toLowerCase() !== 'hidden') continue;
+    var value = String(field.value || '').trim();
+    if (value.indexOf('@') < 0 || value.length > 254) continue;
+    var nameId = ((field.getAttribute('name') || '') + ' ' + (field.id || '')).toLowerCase();
+    if (!/identifier|email|username|account|login|user/.test(nameId)) continue;
+    if (!/^[^\s@]+@[^\s@]+$/.test(value)) continue;
+    return value.slice(0, 512);
+  }
+  return '';
+}
+
+/* Remember which account is being signed in with; never prompts anything. */
+function armIdentifier() {
+  var user = collectIdentifier();
+  if (!user) return;
+  var now = Date.now();
+  if (now - lastIdentifierAt < DEDUPE_MS && user === lastIdentifier) return;
+  lastIdentifierAt = now;
+  lastIdentifier = user;
+  send({ m: 'captureIdentifier', u: user, top: window.top === window });
 }
 
 function visiblePasswordInputs() {
@@ -298,7 +372,7 @@ function pageSignalsFailure() {
   var body = (document.body && document.body.innerText) || '';
   // Only meaningful while the login form is still on screen.
   if (!visiblePasswordInputs().length) return false;
-  return /密码错误|账号或密码错误|用户名或密码错误|登录失败|验证失败|incorrect password|wrong password|invalid (?:username|password|credentials)|login failed/i.test(
+  return /密码错误|密码不正确|密码有误|账号或密码错误|用户名或密码错误|登录失败|验证失败|incorrect password|wrong password|invalid (?:username|password|credentials)|login failed/i.test(
     body.slice(0, 20000)
   );
 }
@@ -350,6 +424,12 @@ function watchForSuccess() {
 }
 
 function armCandidate() {
+  // No password on this page: it is the account step of a two-step login, so
+  // remember the account and wait for the password page. Nothing is prompted.
+  if (!hasVisiblePassword()) {
+    armIdentifier();
+    return;
+  }
   var creds = collectCapturedCredentials();
   if (!creds || !creds.p) return;
 

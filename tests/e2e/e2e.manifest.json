@@ -5,6 +5,7 @@
       "test-capture-smoke.cjs",
       "test-capture-sameurl.cjs",
       "test-capture-dedupe.cjs",
+      "test-capture-twostep.cjs",
       "test-unlock-agent.cjs"
     ],
     "full": [
@@ -12,6 +13,7 @@
       "test-capture-smoke.cjs",
       "test-capture-sameurl.cjs",
       "test-capture-dedupe.cjs",
+      "test-capture-twostep.cjs",
       "test-unlock-agent.cjs",
       "test-group.cjs",
       "test-saveprompt.cjs",

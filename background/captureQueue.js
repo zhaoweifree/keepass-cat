@@ -2,19 +2,22 @@
 /**
  * Login-capture queue extracted from background.js.
  *
- * Two encrypted session records: `captureCandidate` (brief, one submitted
- * pair per tab) and `capture.queue` (unhandled logins, the badge count).
- * Message names and storage keys are unchanged.
+ * Three encrypted session records: `captureCandidate` (brief, one submitted
+ * pair per tab), `capture.pendingUsername` (the account of a two-step login,
+ * waiting for the password step) and `capture.queue` (unhandled logins, the
+ * badge count). Message names and storage keys are unchanged.
  */
 import {
   CAPTURE_CANDIDATE_TTL_MS,
   CAPTURE_PAGE_READY_TTL_MS,
   CAPTURE_QUEUE_TTL_MS,
+  CAPTURE_USERNAME_TTL_MS,
 } from '@/lib/constants.js';
 import { loginUrlRank } from '@/lib/matchLevel.js';
 
 export const CAPTURE_CANDIDATE_KEY = 'captureCandidate';
 export const CAPTURE_QUEUE_KEY = 'capture.queue';
+export const CAPTURE_USERNAME_KEY = 'capture.pendingUsername';
 
 function normalizeCaptureUrl(value) {
   var raw = String(value == null ? '' : value).trim();
@@ -118,6 +121,48 @@ export function createCaptureQueue(deps) {
   }
 
   /*
+   * The account step of a two-step login (Google asks for the address, then
+   * renders the password step at a new URL with no visible account field).
+   * Remembered per tab and site, consumed by the password step. Nothing is
+   * queued or prompted here.
+   */
+  function setIdentifier(message, sender) {
+    var tab = sender && sender.tab;
+    if (!tab || typeof tab.id !== 'number') return Promise.resolve();
+    var username = typeof message.u === 'string' ? message.u.trim().slice(0, 512) : '';
+    if (!username) return Promise.resolve();
+    var where = siteOfUrl(sender.url || tab.url || '');
+    if (!where) return Promise.resolve();
+    var record = { tabId: tab.id, site: where, username: username, at: Date.now() };
+    console.log('[capture] account remembered for the next step: ' + where);
+    return protectedMemory.setData(CAPTURE_USERNAME_KEY, record).catch(function (e) {
+      console.warn('[capture] account write failed:', e);
+    });
+  }
+
+  /* The remembered account for this tab+site. One password step consumes it. */
+  function takeIdentifier(tabId, url) {
+    var where = siteOfUrl(url);
+    return protectedMemory
+      .getData(CAPTURE_USERNAME_KEY)
+      .then(function (saved) {
+        if (!saved || saved.tabId !== tabId || saved.site !== where) return '';
+        if (Date.now() - (saved.at || 0) > CAPTURE_USERNAME_TTL_MS) {
+          return protectedMemory.clearData(CAPTURE_USERNAME_KEY).then(function () {
+            return '';
+          });
+        }
+        console.log('[capture] password step using remembered account');
+        return protectedMemory.clearData(CAPTURE_USERNAME_KEY).then(function () {
+          return String(saved.username || '').trim();
+        });
+      })
+      .catch(function () {
+        return '';
+      });
+  }
+
+  /*
    * The content script noticed a real login submit. Keep the pair encrypted
    * as a PENDING candidate — no save window until a success signal arrives
    * (navigation, SPA form gone, or an explicit content-script confirmation).
@@ -148,21 +193,31 @@ export function createCaptureQueue(deps) {
           url = pageUrl;
         }
         if (!/^https?:/i.test(url)) return;
-        var candidate = {
-          tabId: tab.id,
-          username: typeof message.u === 'string' ? message.u.slice(0, 512) : '',
-          password: password.slice(0, 1024),
-          url: url,
-          // Whether the submitting document WAS the tab's document. A fresh
-          // document announcing itself only proves a login when the submit
-          // happened in the top frame; a widget's own reload proves nothing.
-          fromTop: message.top !== false,
-          at: Date.now(),
-        };
-        console.log('[capture] submit stored for ' + url);
-        return protectedMemory.setData(CAPTURE_CANDIDATE_KEY, candidate).catch(function (e) {
-          console.warn('[capture] candidate write failed:', e);
-        });
+        var typedUser = typeof message.u === 'string' ? message.u.trim() : '';
+        /*
+         * Two-step logins submit the password alone. Fall back to the account
+         * the identifier step remembered; without it the prompt would offer to
+         * save a password with no username, which is useless in the vault.
+         */
+        return (typedUser ? Promise.resolve(typedUser) : takeIdentifier(tab.id, url)).then(
+          function (rememberedUser) {
+            var candidate = {
+              tabId: tab.id,
+              username: String(typedUser || rememberedUser || '').slice(0, 512),
+              password: password.slice(0, 1024),
+              url: url,
+              // Whether the submitting document WAS the tab's document. A fresh
+              // document announcing itself only proves a login when the submit
+              // happened in the top frame; a widget's own reload proves nothing.
+              fromTop: message.top !== false,
+              at: Date.now(),
+            };
+            console.log('[capture] submit stored for ' + url);
+            return protectedMemory.setData(CAPTURE_CANDIDATE_KEY, candidate).catch(function (e) {
+              console.warn('[capture] candidate write failed:', e);
+            });
+          }
+        );
       })
       .catch(function (e) {
         console.warn('[capture] submit failed:', e);
@@ -201,6 +256,17 @@ export function createCaptureQueue(deps) {
             console.log('[capture] page-ready from a widget submit, ignored');
             return;
           }
+          /*
+           * Only a document at the SAME url can be the result of a same-url
+           * POST. A fresh document elsewhere is a navigation, which the
+           * navigation path confirms (and guards) on its own — accepting it
+           * here let the account step's own page-ready confirm a password that
+           * had not been submitted yet.
+           */
+          if (url && normalizeCaptureUrl(url) !== normalizeCaptureUrl(cand.url)) {
+            console.log('[capture] page-ready at another url, ignored');
+            return;
+          }
         }
         var usesUrl = reason !== 'form-gone' && reason !== 'page-ready';
         if (usesUrl && url) {
@@ -210,9 +276,33 @@ export function createCaptureQueue(deps) {
           if (normalizeCaptureUrl(url) === normalizeCaptureUrl(cand.url)) return;
         }
         if (url && reason !== 'form-gone') {
-          // Same site (including a login iframe on a sibling subdomain) is
-          // enough; an unrelated host cannot confirm the prompt.
-          if (!sameSite(cand.url, url)) return;
+          /*
+           * Same site (including a login iframe on a sibling subdomain) is
+           * enough; an unrelated host cannot confirm the prompt.
+           *
+           * Federated logins are the exception: the submit happens on the
+           * identity provider and the tab lands on the app itself
+           * (accounts.google.com -> mail.google.com), which is the strongest
+           * success signal there is. Only a top document that submitted a
+           * password can use it, and only when the tab actually changed URL.
+           */
+          if (!sameSite(cand.url, url)) {
+            var federated = reason === 'navigation' && cand.fromTop;
+            if (!federated) return;
+            cand.federated = true;
+            console.log('[capture] cross-site redirect accepted: ' + cand.url + ' -> ' + url);
+          }
+          /*
+           * A same-site move to another authentication page is the NEXT step of
+           * a two-step login (Google: /signin/identifier -> /signin/challenge/
+           * pwd), not a finished login. Confirming there would offer to save a
+           * password the server has not accepted yet, and an error page at such
+           * a URL would offer to save a wrong one. Wait for the real landing.
+           */
+          if (!cand.federated && reason === 'navigation' && authStepPath(url)) {
+            console.log('[capture] still an auth step, waiting: ' + url);
+            return;
+          }
         }
         console.log('[capture] confirmed via ' + reason + ' -> ' + (url || '(same url)'));
         return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY).then(function () {
@@ -227,6 +317,30 @@ export function createCaptureQueue(deps) {
   function site(host) {
     var parts = String(host || '').toLowerCase().split('.');
     return parts.length > 2 ? parts.slice(-2).join('.') : parts.join('.');
+  }
+
+  function siteOfUrl(value) {
+    try {
+      return site(new URL(String(value || '')).hostname);
+    } catch (e) {
+      return '';
+    }
+  }
+
+  /*
+   * A URL that is an authentication step rather than a landing page. Matched on
+   * whole path segments so /login-success or /account/passwords do not count.
+   */
+  function authStepPath(value) {
+    var path = '';
+    try {
+      path = new URL(String(value || '')).pathname.toLowerCase();
+    } catch (e) {
+      return false;
+    }
+    return /\/(?:login|log-in|signin|sign-in|auth|authenticate|authorize|sso|challenge|identifier|password|passwd|verify|verification|mfa|2fa)(?:\/|$)/.test(
+      path
+    );
   }
 
   function sameSite(fromUrl, toUrl) {
@@ -290,6 +404,17 @@ export function createCaptureQueue(deps) {
    * unless the exact credentials are already saved.
    */
   function promptNow(tabId, cand) {
+    /*
+     * A federated login is submitted on an authentication URL whose path and
+     * query are meaningless afterwards (Google: /v3/signin/challenge/pwd?TL=...).
+     * Store the site itself so the entry can match the app the user lands on.
+     * Ordinary same-site logins keep the page they were typed on.
+     */
+    if (cand.federated && authStepPath(cand.url)) {
+      try {
+        cand.url = new URL(cand.url).origin + '/';
+      } catch (e) {}
+    }
     return entriesSnapshot()
       .then(function (entries) {
         var targetUrl = normalizeCaptureUrl(cand.url);
@@ -456,6 +581,7 @@ export function createCaptureQueue(deps) {
   return {
     fresh: fresh,
     submit: submit,
+    setIdentifier: setIdentifier,
     confirmLogin: confirmLogin,
     dropCandidate: dropCandidate,
     confirm: confirm,
