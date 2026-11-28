@@ -77,7 +77,12 @@ export default defineConfig(({ command }) => ({
     watch: isDev ? {} : undefined,
     outDir: r('extension/dist'),
     emptyOutDir: false,
-    minify: false,
+    // Production packages ship minified bundles with no source maps. This used to
+    // be `false` unconditionally, and the packager ran without NODE_ENV=production,
+    // so every shipped zip carried dev builds with the whole source tree inlined
+    // as a source map — several megabytes the popup had to parse before its first
+    // paint (the "popup opens white for a moment" report).
+    minify: isDev ? false : 'esbuild',
     sourcemap: isDev ? 'inline' : false,
     rollupOptions: {
       input: {

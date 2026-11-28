@@ -4,6 +4,8 @@ const zhCN: Record<string, string> = {
   'Master password': '主密码',
   'No keyfile selected. (click to change)': '未选择密钥文件（点击更换）',
   'No keyfile': '不使用密钥文件',
+  'Accounts saved for this site': '本网站已保存的账号',
+  'Enter the master password to fill this account.': '输入主密码后将填充该账号的密码。',
   'Manage Keyfiles': '管理密钥文件',
   'Do not remember': '不记住',
   'Remember password:': '记住密码时间：',
@@ -539,6 +541,12 @@ const zhCN: Record<string, string> = {
   'Lock the database after': '多久后锁定数据库',
   'How long the unlocked database stays available without asking for the master password again. After the timeout, the vault locks and the master password is required.': '解锁后的密码库在多久内可以免输主密码使用。超时后自动锁定，再次使用需输入主密码。',
   'Applies from the next unlock on. "Never lock" keeps the master key cached on this device until the browser profile is cleared.': '自下次解锁时生效。「永不锁定」会把主密钥缓存在本设备，直到浏览器配置数据被清除。',
+  // ===== In-page master password prompt =====
+  'Unlock Keepass Cat': '解锁 Keepass Cat',
+  'Master password for {0}': '「{0}」的主密码',
+  'Enter the master password to fill the password field.': '输入主密码后将填充该账号的密码。',
+  'Unlock and fill': '解锁并填充',
+  'Wrong master password.': '主密码错误。',
 };
 
 export default zhCN;

@@ -85,10 +85,16 @@ function packageAll() {
   fs.removeSync(BUILD);
   fs.ensureDirSync(DIST);
 
-  console.log('[pack] building shared bundles (background / content / web)...');
-  run('npx vite build --config vite.config.background.mts');
-  run('npx vite build --config vite.config.content.mts');
-  run('npx vite build');
+  console.log('[pack] building shared bundles (background / content / agent / web)...');
+  // NODE_ENV=production makes the vite config emit minified bundles without
+  // inline source maps. Without it the packager shipped development builds:
+  // unminified code plus the entire source tree embedded as a source map, which
+  // the popup had to parse before it could paint anything.
+  const buildEnv = { NODE_ENV: 'production' };
+  run('npx vite build --config vite.config.background.mts', buildEnv);
+  run('npx vite build --config vite.config.content.mts', buildEnv);
+  run('npx vite build --config vite.config.agent.mts', buildEnv);
+  run('npx vite build', buildEnv);
 
   const targets = [
     { name: 'chrome', env: {}, zip: 'keepass-cat-chrome.zip' },

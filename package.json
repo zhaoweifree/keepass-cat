@@ -1,7 +1,7 @@
 {
   "name": "keepass-cat",
   "description": "Keepass Cat - KeePass password manager and autofill",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "type": "module",
   "author": "helloworldbugs",
   "license": "MIT",

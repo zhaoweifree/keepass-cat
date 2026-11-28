@@ -61,10 +61,11 @@ export default {
         .then((queue) => {
           let list = Array.isArray(queue) ? queue : [];
           /*
-           * The queue must never show the same account twice: legacy items
-           * (or a race between two submits) can stack, so keep the newest item
-           * per URL+username. Confirmed items win over unconfirmed ones so a
-           * user's explicit choice is never the one dropped.
+           * One row per account, and the row is always the LAST login typed for
+           * it: submitting the same username again means the earlier password
+           * is stale. (Items are appended with a timestamp, so the newest one
+           * wins by sorting ascending and overwriting.) Legacy duplicates from
+           * older builds are collapsed by the same pass.
            */
           const byAccount = new Map();
           list
@@ -72,16 +73,31 @@ export default {
             .sort((a, b) => (a && a.at ? a.at : 0) - (b && b.at ? b.at : 0))
             .forEach((item) => {
               if (!item || !item.id) return;
-              const key = (item.url || '') + '\u0000' + (item.username || '').trim();
-              const prev = byAccount.get(key);
-              if (!prev || (!!item.confirmed && !prev.confirmed)) byAccount.set(key, item);
+              byAccount.set(this.accountKey(item), item);
             });
-          this.items = Array.from(byAccount.values());
+          this.items = Array.from(byAccount.values()).sort(
+            (a, b) => (b && b.at ? b.at : 0) - (a && a.at ? a.at : 0)
+          );
           this.autoSaveConfirmed();
         })
         .catch(() => {
           this.items = [];
         });
+    },
+    /*
+     * The identity a queued login belongs to: URL without query/trailing slash,
+     * plus the username. Must match the background's normalizeCaptureUrl so two
+     * spellings of the same login cannot produce two rows.
+     */
+    accountKey(item) {
+      let url = String(item.url || '').trim();
+      try {
+        const parsed = new URL(url);
+        url = (parsed.protocol + '//' + parsed.host + parsed.pathname.replace(/\/+$/, '')).toLowerCase();
+      } catch (e) {
+        url = url.toLowerCase().replace(/\/+$/, '');
+      }
+      return url + '\u0000' + String(item.username || '').trim();
     },
     /*
      * Items the user already confirmed in the page dialog are written to the

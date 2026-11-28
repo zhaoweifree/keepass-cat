@@ -189,14 +189,26 @@ export default {
         const fresh = await this.keepassService.reparseLocal();
         this.entries = fresh || [];
         this.groups = this.keepassService.getGroups() || [];
-      } catch (e) {}
+        return this.entries;
+      } catch (e) {
+        return null;
+      }
     },
     async afterWrite() {
-      await this.refreshEntries();
+      const fresh = await this.refreshEntries();
       this.checked = {};
       if (this.secureCache) {
-        this.secureCache.clear('secureCache.entries');
-        this.secureCache.clear('secureCache.entries', 'local');
+        if (Array.isArray(fresh) && fresh.length) {
+          // Both entry mirrors follow the edited vault instead of being dropped:
+          // the in-page fill icon and the locked account list used to lose the
+          // entries after every batch operation until the next unlock rewrote
+          // them.
+          this.secureCache.save('secureCache.entries', fresh);
+          this.secureCache.save('secureCache.entries', fresh, 'local');
+        } else {
+          this.secureCache.clear('secureCache.entries');
+          this.secureCache.clear('secureCache.entries', 'local');
+        }
       }
     },
     async runDelete() {

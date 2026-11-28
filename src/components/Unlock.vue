@@ -70,6 +70,13 @@ export default defineComponent({
       syncToast: '',
       isUnlocked: false,
       masterPassword: '',
+      // Saved accounts for the current page while the vault is locked (title +
+      // username only). Choosing one is a request to fill it once unlocked.
+      siteAccounts: [],
+      selectedAccountId: '',
+      // Resolves once the tab URL and its credential frames are known; the
+      // unlock form never waits for it.
+      tabDetailsPromise: null,
       isMasterPasswordInputVisible: false,
       keyFiles: [], // list of all available
       selectedKeyFile: undefined, // chosen keyfile object
@@ -188,9 +195,19 @@ export default defineComponent({
 
     // Restore browse state
     if (this.unlockedState.cacheGet('showBrowse')) this.showBrowse = true;
-    // modify unlockedState internal state
-    await this.unlockedState.getTabDetails();
-    perfLog('tab-details');
+    /*
+     * Tab details drive entry ranking and filling; they are NOT needed to draw
+     * the unlock form. They used to be awaited here before anything else, which
+     * is why opening the popup on a page with a slow iframe stayed blank until
+     * the 2.5 s watchdog below. Now they load in parallel and only the paths
+     * that rank or fill entries wait for them (see awaitTabDetails()).
+     */
+    this.tabDetailsPromise = Promise.resolve()
+      .then(() => this.unlockedState.getTabDetails())
+      .then(() => perfLog('tab-details'))
+      .catch((err) => {
+        console.warn('[unlock-mount] tab details failed:', err && err.message);
+      });
 
     if (!this.isUnlocked) {
 
@@ -221,70 +238,65 @@ export default defineComponent({
          * The cached entry list may exist while the vault is LOCKED (the local
          * copy feeds the in-page icon). Cached entries are only shown as the
          * unlocked list when a cached master key exists; without one the user
-         * gets the real unlock screen (with the pending save prompts listed
-         * above it) instead of a read-only lookalike that cannot save or fill.
+         * gets the real unlock screen instead of a read-only lookalike that
+         * cannot save or fill.
+         *
+         * Both reads start together, and the lock state decides the first paint:
+         * reading the entries is useless while locked, and the entries can be
+         * rendered without waiting for them to land.
          */
-        let usage = null;
-        try {
-          usage = await this.settings.getCurrentDatabaseUsage();
-        } catch (e) {}
+        const usagePromise = this.settings.getCurrentDatabaseUsage().catch(() => null);
+        const entriesPromise = this.secureCache.get('secureCache.entries').catch(() => undefined);
+        // A stuck storage/port answer falls back to "locked": the unlock form is
+        // always safe to show, a blank window is not.
+        const usage = await Promise.race([
+          usagePromise,
+          new Promise((resolve) => setTimeout(() => resolve(null), 700)),
+        ]);
         const hasCachedKey = !!(usage && usage.passwordKey !== undefined);
-        console.log(
-          '[unlock-mount] cached key check:',
-          hasCachedKey,
-          'usage:',
-          usage ? JSON.stringify(Object.keys(usage)) : '(null)',
-          'passwordKey type:',
-          usage ? typeof usage.passwordKey : '(none)'
-        );
+        perfLog('lock-state', 'cachedKey=' + hasCachedKey);
 
-        perfLog('cache-read-start', 'session');
-        let entries = await this.secureCache.get('secureCache.entries');
-        perfLog('cache-read', 'session entries=' + ((entries && entries.length) || 0));
-        console.log('[unlock-mount] session result:', entries ? entries.length + ' entries' : 'empty');
         if (!hasCachedKey) {
           console.log('[unlock-mount] no cached key: locked, showing the unlock form');
           perfLog('first-paint', 'source=locked-form');
-        } else if (entries !== undefined && entries !== null && entries.length > 0) {
-          console.log('[unlock-mount] session OK, showResults + silentRefresh');
-          this.showResults(entries, true);
-          perfLog('first-paint', 'source=session entries=' + entries.length);
-          this.silentRefresh(entries);
+          this.busy = false;
+          this.initializing = false;
+          // This site's saved accounts (usernames only), so one can be chosen
+          // before the master password is typed.
+          this.loadSiteAccounts();
+          // Still runs for keyfile-only vaults: they can open with no password.
+          this.autoUnlock();
         } else {
-          console.log('[unlock-mount] session empty, trying local...');
-          // Session empty — try local storage for instant display
-          try {
-            perfLog('cache-read-start', 'local');
-            let localRaw = await this.secureCache.get('secureCache.entries', 'local');
-            perfLog('cache-read', 'local entries=' + ((localRaw && localRaw.length) || 0));
-            console.log('[unlock-mount] local result:', localRaw ? localRaw.length + ' entries' : 'empty');
-            if (localRaw !== undefined && localRaw !== null && localRaw.length > 0) {
-              console.log('[unlock-mount] local OK, showResults + silentRefresh');
-              this.showResults(localRaw, true);
-              perfLog('first-paint', 'source=local entries=' + localRaw.length);
-              this.silentRefresh(localRaw);
+          perfLog('cache-read-start', 'session');
+          let entries = await Promise.race([
+            entriesPromise,
+            new Promise((resolve) => setTimeout(() => resolve(undefined), 700)),
+          ]);
+          perfLog('cache-read', 'session entries=' + ((entries && entries.length) || 0));
+          if (!entries || !entries.length) {
+            // Session empty — try the local copy for instant display.
+            try {
+              entries = await this.secureCache.get('secureCache.entries', 'local');
+            } catch (e) {
+              entries = undefined;
             }
-          } catch (e) {
-            console.error('[unlock-mount] local get failed:', e);
+            perfLog('cache-read', 'local entries=' + ((entries && entries.length) || 0));
           }
-          console.log('[unlock-mount] isUnlocked:', this.isUnlocked, '— try_autounlock?', !this.isUnlocked);
-          if (!this.isUnlocked) this.autoUnlock();
+          if (entries && entries.length) {
+            await this.awaitTabDetails();
+            this.showResults(entries, true);
+            perfLog('first-paint', 'source=cache entries=' + entries.length);
+            this.silentRefresh(entries);
+          } else {
+            perfLog('first-paint', 'source=auto-unlock');
+            this.autoUnlock();
+          }
         }
       } catch (err) {
         console.error('[unlock-mount] session get crashed:', err);
-        this.secureCache.clear('secureCache.entries');
-        // Session failed — the (encrypted) local copy is still safe to show for
-        // as long as a cached key exists; otherwise stay on the unlock form.
-        try {
-          let usage = await this.settings.getCurrentDatabaseUsage().catch(() => null);
-          if (usage && usage.passwordKey !== undefined) {
-            let localRaw = await this.secureCache.get('secureCache.entries', 'local');
-            if (localRaw !== undefined && localRaw !== null && localRaw.length > 0) {
-              this.showResults(localRaw, true);
-            }
-          }
-        } catch (_) {}
-        if (!this.isUnlocked) this.autoUnlock();
+        this.initializing = false;
+        this.busy = false;
+        this.autoUnlock();
       }
       console.log('[unlock-mount] done, busy:', this.busy);
       perfLog('mounted-done', 'unlocked=' + this.isUnlocked);
@@ -306,6 +318,99 @@ export default defineComponent({
     if (this.onWindowFocus) window.removeEventListener('focus', this.onWindowFocus);
   },
   methods: {
+    /*
+     * Wait for the tab's URL and credential-bearing frames, but never longer
+     * than it takes for them to time out on their own. Ranking an entry list
+     * without the tab URL would offer the wrong matches, so the callers that
+     * rank or fill do wait — the unlock form itself does not.
+     */
+    async awaitTabDetails() {
+      const cap = (p, ms) =>
+        Promise.race([
+          Promise.resolve(p).catch(() => {}),
+          new Promise((resolve) => setTimeout(resolve, ms)),
+        ]);
+      await cap(this.tabDetailsPromise, 1200);
+      if (this.unlockedState && this.unlockedState.framesReady) {
+        await cap(this.unlockedState.framesReady, 1200);
+      }
+    },
+    /*
+     * While locked, list the accounts saved for the current page so the user can
+     * pick one before typing the master password. The background computes the
+     * match from its own (still encrypted) entry mirror, so this works before
+     * any unlock and needs no tab details in the popup.
+     */
+    loadSiteAccounts() {
+      const ask = (tabId) => {
+        try {
+          const message = { m: 'lockedSiteMatches' };
+          // The tab the popup was opened from; without it the background falls
+          // back to the active tab of the current window.
+          if (typeof tabId === 'number') message.tabId = tabId;
+          chrome.runtime.sendMessage(message, (resp) => {
+            void chrome.runtime.lastError;
+            if (this.isUnlocked) return;
+            if (resp && Array.isArray(resp.entries)) {
+              this.siteAccounts = resp.entries.slice(0, 12);
+              console.log('[unlock-mount] site accounts:', this.siteAccounts.length);
+            }
+          });
+        } catch (e) {}
+      };
+      // Wait for the tab id, but never hold the list hostage to it.
+      Promise.race([
+        Promise.resolve(this.tabDetailsPromise).catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, 400)),
+      ]).then(() => {
+        if (this.isUnlocked) return;
+        const tabId = this.unlockedState && this.unlockedState.tabId;
+        ask(typeof tabId === 'number' ? tabId : undefined);
+      });
+    },
+    /*
+     * After a database switch the silent unlock may or may not open the new
+     * file; if the form stays up, this page's accounts for the NEW file have to
+     * be listed (the previous file's list was dropped). The reply is discarded
+     * when an unlock lands first (see loadSiteAccounts), and showResults clears
+     * the list anyway.
+     */
+    showSiteAccountsSoon() {
+      setTimeout(() => {
+        if (!this.isUnlocked) this.loadSiteAccounts();
+      }, 400);
+    },
+    pickAccount(account) {
+      if (!account) return;
+      this.selectedAccountId = this.selectedAccountId === account.id ? '' : account.id;
+      if (this.selectedAccountId) this.focusMasterPassword();
+    },
+    /*
+     * Finish a pick made on the locked screen: the vault is open now, so the
+     * password can be decrypted and filled. autofill() closes the popup, which
+     * is what the user expects after choosing an account here.
+     */
+    fillSelectedAccount() {
+      if (!this.selectedAccountId) return;
+      const id = this.selectedAccountId;
+      this.selectedAccountId = '';
+      const entries = this.unlockedState.cacheGet('allEntries') || [];
+      const entry = entries.filter((e) => String(e.id) === String(id))[0];
+      if (!entry) return;
+      // autofill() posts into the tab recorded by getTabDetails() and then closes
+      // this window. Without a tab id (tab lookup failed) the fill would go
+      // nowhere and the popup would close silently, so leave the entry list on
+      // screen instead.
+      if (typeof this.unlockedState.tabId !== 'number') {
+        console.warn('[unlock] no tab to fill; keeping the popup open');
+        return;
+      }
+      try {
+        this.unlockedState.autofill(entry);
+      } catch (e) {
+        console.warn('[unlock] autofill after unlock failed:', e && e.message);
+      }
+    },
     /**
      * Put the caret in the master password field.
      *
@@ -392,25 +497,67 @@ export default defineComponent({
         chrome.runtime.sendMessage({ m: 'consumePendingFill' }, (resp) => {
           void chrome.runtime.lastError;
           if (
-            resp &&
-            resp.pending &&
-            typeof resp.pending.tabId === 'number' &&
-            resp.pending.tabId >= 0
+            !resp ||
+            !resp.pending ||
+            typeof resp.pending.tabId !== 'number' ||
+            resp.pending.tabId < 0
           ) {
+            return;
+          }
+          // The record only names the entry; the entries decrypted by this
+          // unlock are right here, so no second read of the background mirror
+          // (which may not have been written yet) is needed.
+          const entries = this.unlockedState.cacheGet('allEntries') || [];
+          const entry = entries.filter((e) => String(e.id) === String(resp.pending.entryId))[0];
+          if (!entry) return;
+          let username = '';
+          let password = '';
+          try {
+            username = this.unlockedState.getDecryptedAttribute(entry, 'userName') || '';
+            password = this.unlockedState.getDecryptedAttribute(entry, 'password') || '';
+          } catch (e) {
+            return;
+          }
+          if (!username && !password) return;
+          /*
+           * The page tab may be reloading its content script right after the
+           * unlock (the popup opening can pause it, and a re-inject races this
+           * message). One retry covers that window; a page that never had the
+           * script answers with an error both times and is simply left alone.
+           */
+          const sendFill = (attempt) => {
             try {
               chrome.tabs.sendMessage(
                 resp.pending.tabId,
                 {
                   m: 'fillPassword',
-                  u: resp.pending.username,
-                  p: resp.pending.password,
+                  u: username,
+                  p: password,
                   o: resp.pending.url,
                   force: true,
                 },
-                () => void chrome.runtime.lastError
+                () => {
+                  const err = chrome.runtime.lastError;
+                  if (!err) return;
+                  /*
+                   * "The message port closed before a response was received" is
+                   * the NORMAL outcome: the content script fills and never calls
+                   * sendResponse. Only a missing receiving end (the frame is
+                   * reloading and has no content script yet) is worth a retry.
+                   */
+                  const noReceiver = /Receiving end does not exist|Could not establish connection/i.test(
+                    err.message || ''
+                  );
+                  if (noReceiver && attempt < 2) {
+                    setTimeout(() => sendFill(attempt + 1), 300);
+                    return;
+                  }
+                  if (noReceiver) console.warn('[pendingFill] fill not delivered:', err.message);
+                }
               );
             } catch (e) {}
-          }
+          };
+          sendFill(0);
         });
       } catch (e) {}
     },
@@ -488,6 +635,10 @@ export default defineComponent({
           this.hidePassword = undefined;
           this.hideKeyFile = undefined;
           this.rememberedPassword = false;
+          // The account list belongs to the previous file: drop it now and let
+          // the silent-unlock chain reload it for the new one.
+          this.siteAccounts = [];
+          this.selectedAccountId = '';
           this.listVersion += 1;
           this.$router.route('/unlock/' + provider.key + '/' + encodeURIComponent(db.title));
           this.loadKeyFiles();
@@ -496,6 +647,9 @@ export default defineComponent({
         .then(() => {
           // Honour a remembered password for the newly chosen file, if any.
           this.autoUnlock();
+          // autoUnlock can still leave the form up (no credentials for the new
+          // file); the locked screen then needs the new file's account list.
+          this.showSiteAccountsSoon();
         })
         .catch((err) => {
           this.unlockedMessages.error = (err && err.message) || String(err);
@@ -521,11 +675,26 @@ export default defineComponent({
           this.secureCache.clear(key);
           this.secureCache.clear(key, 'local');
         }
+        // Only the SESSION entry mirror goes. The encrypted local mirror stays so
+        // the in-page fill icon keeps offering this site's accounts (username
+        // only; passwords stay protected) exactly as it does after an auto-lock —
+        // manual lock used to wipe it, which made the icon vanish from every
+        // login page until the next unlock. The database switch path above still
+        // drops the local copy: it belongs to the previous file.
         this.secureCache.clear('secureCache.entries');
-        this.secureCache.clear('secureCache.entries', 'local');
         this.unlockedState.clearClipboardState();
         this.unlockedState.clearCache(); // new
         this.isUnlocked = false;
+        // Freshly locked: offer this page's accounts again, exactly like a popup
+        // opened while locked (the list is only ever built on that path).
+        this.siteAccounts = [];
+        this.selectedAccountId = '';
+        this.loadSiteAccounts();
+        // The icon must fall back to the locked state — and to the pending-save
+        // count when logins are waiting, which is why this is not just "clear".
+        try {
+          chrome.runtime.sendMessage({ m: 'refreshBadge' }, () => void chrome.runtime.lastError);
+        } catch (e) {}
         setBadgeText({ text: '' });
       });
     },
@@ -544,6 +713,10 @@ export default defineComponent({
       // Results are on screen: the initial veil (which keeps the unlock form from
       // flashing for users whose password is remembered) can go.
       this.initializing = false;
+      // The locked account list belongs to the locked screen; once the vault is
+      // open it must not be left behind for a later re-lock. The *selection* is
+      // kept: fillSelectedAccount() runs right after this and needs it.
+      this.siteAccounts = [];
       // A successful read means the file grant is actually in place, whatever
       // queryPermission() claimed; drop any stale "grant needed" prompt.
       // The cache below is a plain object, not reactive: bump the key so the list
@@ -663,7 +836,10 @@ export default defineComponent({
               self.listVersion += 1;
               self.secureCache.save('secureCache.entries', fresh);
               self.settings.getSetDefaultRememberPeriod().then(function (period) {
-                if (period === -2) {
+                // -1 is the current "never lock", -2 the legacy value it replaced.
+                // The local mirror must follow every refresh in that mode, or a
+                // browser restart restores an older copy of the vault.
+                if (period === -1 || period === -2) {
                   self.secureCache.save('secureCache.entries', fresh, 'local');
                 }
               });
@@ -719,7 +895,10 @@ export default defineComponent({
           this.hidePassword = usage.requiresPassword === false;
           this.hideKeyFile = usage.requiresKeyfile === false;
           this.rememberedPassword = usage.passwordKey !== undefined;
-          this.setRememberPeriod(usage.rememberPeriod);
+          // usage.rememberPeriod is deliberately NOT applied: it is a record of
+          // what a PREVIOUS unlock used, and applying it here let the last-used
+          // value overwrite the "Auto lock" setting the user chose in the
+          // advanced settings (the setting reverted the moment a popup opened).
 
           if (usage.passwordKey !== undefined && usage.requiresKeyfile === false) {
             perfLog('auto-unlock', 'path=cached-password');
@@ -795,7 +974,8 @@ export default defineComponent({
           this.hidePassword = usage.requiresPassword === false;
           this.hideKeyFile = usage.requiresKeyfile === false;
           this.rememberedPassword = usage.passwordKey !== undefined;
-          if (usage.rememberPeriod !== undefined) this.setRememberPeriod(usage.rememberPeriod);
+          // The auto-lock interval comes from the advanced settings only (see
+          // autoUnlock): the recorded per-database value is stale by design.
         })
         .catch((err) => {
           console.warn('[unlock] could not read the database usage:', err && err.message);
@@ -824,7 +1004,8 @@ export default defineComponent({
         this.unlockedState.cacheSet('priorityEntries', priority);
         this.secureCache.save('secureCache.entries', fresh);
         this.settings.getSetDefaultRememberPeriod().then((period) => {
-          if (period === -2) this.secureCache.save('secureCache.entries', fresh, 'local');
+          // See silentRefresh(): -1 is "never lock" today, -2 is the legacy value.
+          if (period === -1 || period === -2) this.secureCache.save('secureCache.entries', fresh, 'local');
         });
         chrome.storage.local.set({ lastSync: Date.now() });
         this.showResults(fresh);
@@ -899,7 +1080,7 @@ export default defineComponent({
         .then((passwordKey) => {
           return this.keepassService
             .getDecryptedData(bufferPromise, passwordKey)
-            .then((decryptedData) => {
+            .then(async (decryptedData) => {
               let entries = decryptedData.entries;
               let version = decryptedData.version;
               let dbUsage = {
@@ -924,13 +1105,20 @@ export default defineComponent({
                 });
               }
               this.settings.saveCurrentDatabaseUsage(dbUsage);
-              this.settings.getSetDefaultRememberPeriod(this.rememberPeriod);
+              // The auto-lock SETTING is read-only from here on: writing the
+              // runtime value back here is what made the advanced settings
+              // revert to the old interval after every unlock.
+              // The list is ranked against the tab URL, so make sure it is known
+              // before the entries hit the screen.
+              await this.awaitTabDetails();
               this.showResults(entries);
               if (!quiet) this.busy = false;
               this.masterPassword = '';
               // Housekeeping that needs an unlocked vault (silent, best effort).
               this.purgeExpiredRecycleBin();
               this.consumePendingFill();
+              // An account picked on the locked screen: fill it now and close.
+              this.fillSelectedAccount();
             });
         })
         .catch((err) => {
@@ -963,10 +1151,11 @@ export default defineComponent({
       <spinner size="medium" :message="$t('Unlocking ') + databaseFileName" />
     </div>
 
-    <!-- Captured logins: shown locked or unlocked, so a login the user
-         dismissed with the window's × is still visible (and savable) here. -->
+    <!-- Captured logins are shown only once the vault is open. On the locked
+         screen the pending count lives on the toolbar badge instead, and the
+         list appears the moment the master password is accepted. -->
     <SavePrompts
-      v-if="!busy"
+      v-if="!busy && isUnlocked"
       ref="savePrompts"
       :keepass-service="keepassService"
       :secure-cache="secureCache"
@@ -1015,6 +1204,35 @@ export default defineComponent({
       <div class="unlockLogo stack-item">
         <img src="@/assets/icons/exported/logo.png" width="256px" height="256px" />
           <span>{{ $t('Keepass Cat') }}</span>
+      </div>
+
+      <!-- Saved accounts for this page (usernames only while locked). Picking
+           one is a request to fill it: type the master password and the
+           password field of the page is filled right after the unlock. -->
+      <div v-if="siteAccounts.length" class="site-accounts">
+        <div class="site-accounts-head">
+          <i class="fa fa-user" aria-hidden="true" />
+          <span>{{ $t('Accounts saved for this site') }}</span>
+        </div>
+        <span
+          v-for="account in siteAccounts"
+          :key="account.id"
+          class="site-account selectable"
+          :class="{ selected: selectedAccountId === account.id }"
+          :title="account.userName || account.title"
+          @click="pickAccount(account)"
+        >
+          <i class="fa fa-user-circle-o" aria-hidden="true" />
+          <span class="site-account-name">{{ account.userName || account.title }}</span>
+          <i
+            v-if="selectedAccountId === account.id"
+            class="fa fa-check site-account-check"
+            aria-hidden="true"
+          />
+        </span>
+        <p v-if="selectedAccountId" class="site-account-hint">
+          {{ $t('Enter the master password to fill this account.') }}
+        </p>
       </div>
 
       <form @submit="clickUnlock">
@@ -1205,6 +1423,71 @@ export default defineComponent({
 }
 
 #masterPasswordGroup {
+  /* Accounts saved for this page, offered before the master password is typed. */
+  .site-accounts {
+    margin: 0 0 10px 0;
+    padding: 6px 0;
+    border-top: 1px solid $light-gray;
+    border-bottom: 1px solid $light-gray;
+  }
+
+  .site-accounts-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: #78849a;
+    padding: 0 2px 4px 2px;
+
+    .fa-user {
+      width: 14px;
+      text-align: center;
+    }
+  }
+
+  .site-account {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    box-sizing: border-box;
+    padding: 6px 8px;
+    border-radius: 6px;
+    font-size: 13px;
+    cursor: pointer;
+
+    &:hover {
+      background-color: $light-background-color;
+    }
+
+    &.selected {
+      background-color: rgba(70, 136, 241, 0.12);
+      color: $blue;
+      font-weight: 600;
+    }
+
+    .fa-user-circle-o {
+      color: #78849a;
+      width: 14px;
+      text-align: center;
+    }
+
+    .site-account-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .site-account-check {
+      margin-left: auto;
+      color: $blue;
+    }
+  }
+
+  .site-account-hint {
+    margin: 4px 2px 0 2px;
+    font-size: 12px;
+    color: #78849a;
+  }
   .keyfile-picker {
     background-color: $light-background-color;
     box-sizing: border-box;

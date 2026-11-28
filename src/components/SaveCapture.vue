@@ -40,6 +40,12 @@ export default {
       reveal: false,
       error: '',
       savedMessage: '',
+      // True only when the content is taller than the screen: then the window
+      // stops at the screen edge and the panel scrolls. Otherwise the window
+      // hugs the content and no scrollbar is ever rendered.
+      capped: false,
+      // Monotonic id for fitWindow(): stale measurements are dropped.
+      fitToken: 0,
     };
   },
   computed: {
@@ -127,33 +133,62 @@ export default {
     },
     /*
      * Resizes the popup window to the rendered content. Width and height both
-     * follow the content (the window is created with a small loading size);
-     * when the content exceeds what fits on screen, the window is capped at
-     * the available screen space and the page scrolls instead.
+     * follow the content (the window is created with a small loading size).
+     *
+     * The window frame (title bar, borders) is measured as outer - inner rather
+     * than assumed: chrome.windows.update takes the OUTER size, so a content
+     * height turned straight into a window height left the page ~30 px short and
+     * produced a vertical scrollbar even though everything fit on screen. While
+     * the content fits, the panel never scrolls; `capped` (content taller than
+     * the screen) is the only case that does.
      */
     fitWindow() {
+      // Every state change calls this; only the newest call may apply its
+      // result, otherwise a measurement taken for the loading panel can land
+      // after the ready form and leave the window capped for no reason.
+      const token = (this.fitToken = (this.fitToken || 0) + 1);
       this.$nextTick(() => {
         setTimeout(() => {
           try {
+            if (this.fitToken !== token) return;
             const availW = window.screen.availWidth || 1200;
             const availH = window.screen.availHeight || 800;
             const maxWidth = Math.max(320, availW - 48);
             const maxHeight = Math.max(240, availH - 96);
-            const contentW = Math.ceil(document.documentElement.scrollWidth);
-            const contentH = Math.ceil(document.documentElement.scrollHeight);
-            const width = Math.min(Math.max(contentW + 16, 380), maxWidth);
-            const height = Math.min(Math.max(contentH + 24, 240), maxHeight);
-            if (typeof chrome !== 'undefined' && chrome.windows && chrome.windows.getCurrent) {
-              chrome.windows.getCurrent((w) => {
-                if (w && typeof w.id === 'number') {
-                  chrome.windows.update(w.id, { width: width, height: height }, () => {
-                    void chrome.runtime.lastError;
-                  });
-                }
-              });
+            // scrollHeight is the panel's natural content height even while a
+            // max-height clips what is visible, so the cap never skews it.
+            const panel = document.querySelector('.save-capture');
+            const contentW = Math.ceil(
+              panel ? panel.scrollWidth : document.documentElement.scrollWidth
+            );
+            const contentH = Math.ceil(
+              panel ? panel.scrollHeight : document.documentElement.scrollHeight
+            );
+            if (typeof chrome === 'undefined' || !chrome.windows || !chrome.windows.getCurrent) {
+              this.capped = false;
+              return;
             }
+            chrome.windows.getCurrent((w) => {
+              void chrome.runtime.lastError;
+              if (this.fitToken !== token) return;
+              if (!w || typeof w.id !== 'number') return;
+              const frameH = Math.max(0, (w.height || 0) - window.innerHeight);
+              const frameW = Math.max(0, (w.width || 0) - window.innerWidth);
+              const wantedW = contentW + frameW + 2;
+              const wantedH = contentH + frameH + 2;
+              const capped = wantedH > maxHeight;
+              const width = Math.min(Math.max(wantedW, 380), maxWidth);
+              const height = Math.min(wantedH, maxHeight);
+              chrome.windows.update(w.id, { width: width, height: height }, () => {
+                void chrome.runtime.lastError;
+                if (this.fitToken !== token) return;
+                // Applied after the resize so the measurement above was taken
+                // without any scroll container in the way.
+                this.capped = capped;
+              });
+            });
           } catch (e) {}
-        }, 80);
+        }, 60);
       });
     },
     /* Silent unlock with the remembered key (same source the popup uses). */
@@ -335,7 +370,7 @@ export default {
 </script>
 
 <template>
-  <div class="save-capture">
+  <div class="save-capture" :class="{ 'is-capped': capped }">
     <div v-if="state === 'loading'" class="sc-center">
       <i class="fa fa-spinner fa-spin" aria-hidden="true" />
     </div>
@@ -459,12 +494,18 @@ export default {
 .save-capture {
   box-sizing: border-box;
   padding: 14px;
-  // Content taller than the window (itself capped to the screen) scrolls;
-  // when everything fits there is never a scrollbar to see.
   max-width: 100vw;
-  max-height: calc(100vh - 8px);
-  overflow-x: hidden;
-  overflow-y: auto;
+  // The window is sized to the content (see fitWindow), so no scroll container
+  // is needed and none is rendered: a scrollbar appearing under a window that
+  // already fits is the bug this replaces. Only content taller than the screen
+  // switches the panel into a scroller.
+  overflow: visible;
+
+  &.is-capped {
+    max-height: calc(100vh - 2px);
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
 
   .sc-panel,
   .sc-center {

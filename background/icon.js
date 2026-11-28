@@ -18,6 +18,8 @@
  */
 
 import { collectFields, hasVisibleFillablePasswordField, qualifiesForUsernameOnly } from './fieldDetect.js';
+import { showPasswordPrompt } from './passwordPrompt.js';
+
 
 const ICON_SIZE = 26;
 const ICON_INSET = 5;
@@ -414,7 +416,16 @@ export function initInlineIcon() {
   function fillEntry(entry) {
     closeList();
     send({ m: 'inlineFill', id: entry.id }).then(function (res) {
-      if (res && res.ok) return;
+      if (res && res.ok) {
+        /*
+         * Locked: the username has been filled, the password waits for the
+         * master password. Ask for it right here on the page — the extension
+         * popup used to open instead, which took the user out of the page and
+         * (in Chrome) could refuse to open at all without a gesture.
+         */
+        if (res.lockedOnly) showPasswordPrompt({ entry: entry, labels: labels });
+        return;
+      }
       // Locked, entry gone, or the page refused the fill: re-check so the icons
       // disappear rather than pretending they still work.
       matches = null;

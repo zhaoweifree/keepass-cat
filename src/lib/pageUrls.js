@@ -12,7 +12,7 @@
  * fields. Frames without one - and frames whose content script cannot answer -
  * are ignored, which keeps both matching and the badge honest.
  */
-function credentialFrameUrls(tabId) {
+function credentialFrameUrls(tabId, timeoutMs) {
   return new Promise(function (resolve) {
     if (
       typeof tabId !== 'number' ||
@@ -24,24 +24,47 @@ function credentialFrameUrls(tabId) {
       resolve([]);
       return;
     }
+    /*
+     * Every frame is asked over tabs.sendMessage, and a frame that never answers
+     * (crashed renderer, discarded tab, a service worker waking up) would leave
+     * the promise pending forever. The popup awaits this before its first paint,
+     * so a missing answer used to keep the whole window blank until the 2.5 s
+     * watchdog. Answer late is fine; answer never is not.
+     */
+    var done = false;
+    var urls = [];
+    var timer = setTimeout(function () {
+      if (done) return;
+      done = true;
+      resolve(urls.slice());
+    }, typeof timeoutMs === 'number' ? timeoutMs : 700);
+    function finish(urlsSoFar) {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(urlsSoFar);
+    }
     chrome.webNavigation.getAllFrames({ tabId: tabId }, function (frames) {
+      if (done) return;
       if (chrome.runtime.lastError || !frames) {
-        resolve([]);
+        finish([]);
         return;
       }
       var candidates = frames.filter(function (frame) {
         return frame && frame.frameId !== 0 && /^https?:/i.test(frame.url || '');
       });
       if (!candidates.length) {
-        resolve([]);
+        finish([]);
         return;
       }
-      var urls = [];
       var pending = candidates.length;
       candidates.forEach(function (frame) {
-        var finish = function () {
+        var answered = false;
+        var finishOne = function () {
+          if (answered) return;
+          answered = true;
           pending -= 1;
-          if (pending === 0) resolve(urls);
+          if (pending === 0) finish(urls);
         };
         try {
           chrome.tabs.sendMessage(
@@ -52,11 +75,11 @@ function credentialFrameUrls(tabId) {
               if (!chrome.runtime.lastError && response && response.has) {
                 if (urls.indexOf(frame.url) < 0) urls.push(frame.url);
               }
-              finish();
+              finishOne();
             }
           );
         } catch (e) {
-          finish();
+          finishOne();
         }
       });
     });

@@ -56,6 +56,16 @@ function Background(protectedMemory, localMemory, settings) {
       setIgnoreExpired(changes.ignoreExpired.newValue);
       updateBadgeForTab();
     }
+    /*
+     * The session entry mirror and the capture queue are the two facts the
+     * toolbar icon shows. Watching them makes the icon follow unlocks, locks
+     * and handled captures immediately, no matter which page did the write
+     * (popup, save window, unlock agent) — with the global icon/badge this is
+     * also what keeps the state correct through a page refresh.
+     */
+    if (area === 'session' && (changes['secureCache.entries'] || changes[CAPTURE_QUEUE_KEY])) {
+      updateBadgeForTab();
+    }
   });
   chrome.runtime.onInstalled.addListener(settings.upgrade);
   chrome.runtime.onStartup.addListener(forgetStuff);
@@ -117,23 +127,29 @@ function Background(protectedMemory, localMemory, settings) {
   // background-only shortcut path.
   function performAutofill(tabId, userName, password, force) {
     var fillAllFrames = function() {
-      chrome.webNavigation.getAllFrames({tabId: tabId}, function(frames) {
-        if (!frames) return;
-        frames.forEach(function(f) {
-          var url = new URL(f.url);
-          var frameOrigin = url.protocol + '//' + url.hostname + '/';
-          chrome.tabs.sendMessage(tabId, {
-            m: 'fillPassword',
-            u: userName,
-            p: password,
-            o: frameOrigin,
-            force: !!force,
-          }, {frameId: f.frameId});
+      return new Promise(function (resolve) {
+        chrome.webNavigation.getAllFrames({tabId: tabId}, function(frames) {
+          if (!frames) { resolve(); return; }
+          frames.forEach(function(f) {
+            var url = new URL(f.url);
+            var frameOrigin = url.protocol + '//' + url.hostname + '/';
+            chrome.tabs.sendMessage(tabId, {
+              m: 'fillPassword',
+              u: userName,
+              p: password,
+              o: frameOrigin,
+              force: !!force,
+            }, {frameId: f.frameId});
+          });
+          resolve();
         });
       });
     };
     // Resolves once the content script has been injected, so callers that need to
     // send it another message (e.g. the OTP clipboard copy) can wait for it.
+    // The promise also waits for the frame messages to be dispatched: a fill's
+    // field.focus() used to land AFTER whatever the caller did on resolve
+    // (opening the in-page password dialog), stealing its focus.
     return new Promise(function (resolve) {
       chrome.scripting.executeScript(
         {
@@ -142,8 +158,7 @@ function Background(protectedMemory, localMemory, settings) {
         },
         function () {
           console.log('Autofill script injected.');
-          fillAllFrames();
-          resolve();
+          fillAllFrames().then(resolve);
         }
       );
     });
@@ -415,8 +430,10 @@ function Background(protectedMemory, localMemory, settings) {
 
     /*
      * The popup asks for a fill the inline icon deferred while the vault was
-     * locked (username only). After the unlock the popup consumes this: the
-     * entry's password is decrypted now and filled into the original tab.
+     * locked (username only). Only the record is handed over: the popup holds
+     * the freshly decrypted entries, so it can fill directly. Decrypting here
+     * depended on the session mirror being written already, which raced the
+     * popup's own cache write and sometimes dropped the fill.
      */
     if (message.m == 'consumePendingFill') {
       protectedMemory
@@ -427,31 +444,170 @@ function Background(protectedMemory, localMemory, settings) {
               sendResponse({ pending: null });
               return;
             }
-            return unlockedEntries().then(function (entries) {
-              var entry = null;
-              for (var i = 0; entries && i < entries.length; i++) {
-                if (entries[i].id === pending.entryId) {
-                  entry = entries[i];
-                  break;
-                }
-              }
-              if (!entry) {
-                sendResponse({ pending: null });
-                return;
-              }
-              sendResponse({
-                pending: {
-                  tabId: pending.tabId,
-                  url: pending.url,
-                  username: decryptProtectedField(entry, 'userName'),
-                  password: decryptProtectedField(entry, 'password'),
-                },
-              });
+            sendResponse({
+              pending: {
+                tabId: pending.tabId,
+                entryId: pending.entryId,
+                url: pending.url,
+              },
             });
           });
         })
         .catch(function () {
           sendResponse({ pending: null });
+        });
+      return true; // async response
+    }
+
+    /*
+     * The popup's locked screen asks which saved accounts belong to the current
+     * page, so the user can pick one and unlock straight into a fill. Answered
+     * from the (still encrypted) local mirror, so it works with no unlock; only
+     * usernames and titles are returned, never a password.
+     */
+    if (message.m == 'lockedSiteMatches') {
+      // The caller may name the tab explicitly (the popup knows the tab it was
+      // opened from); otherwise the active tab of the current window is the page
+      // the user clicked the icon on.
+      var withTab = function (tab) {
+        if (!tab || !tab.url || !/^https?:/i.test(tab.url)) {
+          sendResponse({ locked: true, entries: [] });
+          return;
+        }
+        entriesSnapshotForInline()
+          .then(function (snapshot) {
+            if (!snapshot.entries || !snapshot.entries.length) {
+              sendResponse({ locked: snapshot.locked, entries: [] });
+              return;
+            }
+            return pageUrlsForTab(tab).then(function (urls) {
+              var matched = entriesForPage(snapshot.entries, urls && urls.length ? urls : [tab.url]);
+              sendResponse({
+                locked: snapshot.locked,
+                entries: matched
+                  .filter(function (e) {
+                    return typeof e.id === 'string' && e.id;
+                  })
+                  .map(function (e) {
+                    return {
+                      id: e.id,
+                      title: e.title || '',
+                      userName: decryptProtectedField(e, 'userName'),
+                      url: e.url || '',
+                    };
+                  }),
+              });
+            });
+          })
+          .catch(function () {
+            sendResponse({ locked: true, entries: [] });
+          });
+      };
+      if (typeof message.tabId === 'number') {
+        chrome.tabs.get(message.tabId, function (tab) {
+          void chrome.runtime.lastError;
+          withTab(tab);
+        });
+      } else {
+        chrome.tabs.query({ active: true, currentWindow: true }, function (tabs) {
+          withTab(tabs && tabs[0]);
+        });
+      }
+      return true; // async response
+    }
+
+/*
+     * The offscreen unlock agent runs with no chrome.storage of its own (the
+     * offscreen API surface is reduced), so its storage shim forwards every
+     * get/set/remove/clear here. The sender is the agent page; nobody else
+     * sends this message.
+     */
+    if (message.m == '__storageOp') {
+      var areaName = message.area === 'session' ? chrome.storage.session : chrome.storage.local;
+      var op = areaName && areaName[message.op];
+      if (typeof op !== 'function') {
+        sendResponse({ v: [] });
+        return;
+      }
+      var args = Array.isArray(message.args) ? message.args.slice() : [];
+      args.push(function () {
+        // The callback's arguments travel back verbatim (get -> items, the
+        // rest -> nothing).
+        sendResponse({ v: Array.prototype.slice.call(arguments) });
+      });
+      try {
+        op.apply(areaName, args);
+      } catch (e) {
+        sendResponse({ v: [] });
+      }
+      return true; // async response
+    }
+
+    // Locking from the popup, or any other state change: recompute everything
+    // (the generic sweep reads the queue and the entry mirror, so it lands on
+    // the padlock, the count, or the match badge — whichever is right).
+    if (message.m == 'refreshBadge') {
+      lockBadgeOnAllTabs();
+      updateBadgeForTab();
+      sendResponse({ ok: true });
+      return;
+    }
+
+/*
+     * The in-page master-password dialog answers here. The vault is opened by
+     * the offscreen unlock agent (the service worker has no DOM/kdbx parser),
+     * which also caches the key and writes the entry mirror, so the popup and
+     * every other page see the unlocked state right away. Only then is the
+     * password filled into the original tab — the very tab that asked.
+     */
+    if (message.m == 'pageUnlockFill') {
+      var fillTab = sender && sender.tab;
+      if (!fillTab || typeof fillTab.id !== 'number' || !message.password || !message.entryId) {
+        sendResponse({ ok: false, error: 'bad-request' });
+        return;
+      }
+      // The agent page may not have registered its listener the instant
+      // createDocument() resolves, so retry briefly before giving up.
+      function askAgent(attempt) {
+        return chrome.runtime.sendMessage({
+          m: 'agentUnlock',
+          password: message.password,
+          entryId: message.entryId,
+        }).catch(function (err) {
+          if (attempt >= 2) throw err;
+          return new Promise(function (resolve) {
+            setTimeout(resolve, 200);
+          }).then(function () {
+            return askAgent(attempt + 1);
+          });
+        });
+      }
+      ensureUnlockAgent()
+        .then(function () {
+          return askAgent(0);
+        })
+        .then(function (res) {
+          if (!res || !res.ok) {
+            sendResponse({ ok: false, error: (res && res.error) || 'failed' });
+            return;
+          }
+          // The deferred-fill record is obsolete: the fill happens right here.
+          protectedMemory.clearData('pendingFill').catch(function () {});
+          return performAutofill(fillTab.id, res.username, res.password, true).then(function () {
+            sendResponse({ ok: true });
+          });
+        })
+        .catch(function (err) {
+          var reason = String((err && err.message) || err);
+          if (/offscreen-unsupported/i.test(reason)) {
+            // No offscreen documents here (Firefox): fall back to the old flow
+            // — the extension popup opens on the unlock screen and finishes
+            // the deferred fill once the master password is typed there.
+            try {
+              openPopup();
+            } catch (e) {}
+          }
+          sendResponse({ ok: false, error: reason });
         });
       return true; // async response
     }
@@ -554,6 +710,16 @@ function Background(protectedMemory, localMemory, settings) {
             labels: {
               autofill: i18n.t('Autofill from Keepass Cat'),
               expired: i18n.t('Expired'),
+              // The in-page master-password dialog (shown after a fill request
+              // while locked) carries its own texts so the content script never
+              // hardcodes them.
+              unlockTitle: i18n.t('Unlock Keepass Cat'),
+              unlockFor: i18n.t('Master password for {0}'),
+              unlockHint: i18n.t('Enter the master password to fill the password field.'),
+              unlockButton: i18n.t('Unlock and fill'),
+              cancelButton: i18n.t('Cancel'),
+              unlocking: i18n.t('Unlocking database...'),
+              unlockError: i18n.t('Wrong master password.'),
             },
             // A locked vault never auto-fills: the password stays locked.
             autoFill: !!autoFill && !snapshot.locked,
@@ -576,9 +742,10 @@ function Background(protectedMemory, localMemory, settings) {
       var userName = decryptProtectedField(entry, 'userName');
 
       if (snapshot.locked) {
-        // Locked: only the username fills. Filling the password needs an
-        // unlock, so the popup opens on the unlock screen and finishes the
-        // fill there once the user typed the master password.
+        // Locked: the username fills right away. The password waits for the
+        // master password, which the page asks for itself (the in-page dialog)
+        // — opening the extension popup here was both slower and took the
+        // user out of the page they were working on.
         protectedMemory
           .setData('pendingFill', {
             tabId: tab.id,
@@ -587,9 +754,6 @@ function Background(protectedMemory, localMemory, settings) {
             at: Date.now(),
           })
           .catch(function () {});
-        try {
-          openPopup();
-        } catch (e) {}
         return performAutofill(tab.id, userName, '', true).then(function () {
           sendResponse({ ok: true, lockedOnly: true });
         });
@@ -968,14 +1132,38 @@ function Background(protectedMemory, localMemory, settings) {
 
   // Trigger immediately on service worker wake-up
   forgetStuff();
-  setTimeout(updateBadgeForTab, 200); // brief delay for storage to be ready
+  // Deferred through a closure on purpose: updateBadgeForTab is assigned further
+  // down as `var ... = function`, so passing the identifier here (as this used
+  // to) handed setTimeout `undefined` and the first badge paint never happened
+  // until a tab switch.
+  setTimeout(function () {
+    updateBadgeForTab();
+  }, 200); // brief delay for storage to be ready
 
-  // Chrome ignores an alpha-0 badge background and paints its own, so "a bare red
-  // cross" cannot be a badge: the box always shows up. The locked state is drawn
-  // into the action icon instead - the logo with a thick red X in the corner and
-  // no badge at all.
+  /*
+   * Toolbar icon and badge.
+   *
+   * Chrome clears a TAB-SCOPED icon and badge whenever that tab navigates, so
+   * drawing the locked state or the pending-save count per tab made a page
+   * refresh blank both of them until some later event repainted them — the
+   * user saw the lock flip to the plain logo and the count disappear. The two
+   * facts the user actually watches belong to the extension as a whole, so they
+   * are drawn on the GLOBAL icon/badge, which navigation cannot touch:
+   *
+   *   global icon   locked -> padlock | unlocked -> normal logo
+   *   global badge  queue  -> orange count | otherwise -> empty
+   *
+   * Only the per-site match count stays tab-scoped: it is per-tab by nature
+   * and is repainted on activation/navigation like before.
+   */
   var baseIcon = null;
   var lockedIconCache = {};
+
+  function defaultIconPath() {
+    var manifest = chrome.runtime.getManifest();
+    var action = manifest.action || manifest.browser_action || {};
+    return action.default_icon || 'assets/38x38.png';
+  }
 
   function makeCanvas(width, height) {
     if (typeof OffscreenCanvas === 'function') return new OffscreenCanvas(width, height);
@@ -997,16 +1185,42 @@ function Background(protectedMemory, localMemory, settings) {
       .then(function (bitmap) {
         baseIcon = bitmap;
         return bitmap;
+      })
+      .catch(function () {
+        return null;
       });
   }
 
-  function strokeCross(ctx, left, top, right, bottom) {
+  function roundRectPath(ctx, x, y, w, h, r) {
     ctx.beginPath();
-    ctx.moveTo(left, top);
-    ctx.lineTo(right, bottom);
-    ctx.moveTo(right, top);
-    ctx.lineTo(left, bottom);
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  // Padlock inside the plate: body at the bottom, shackle arc on top.
+  function strokeLock(ctx, plateX, plateY, plateSize, color) {
+    var w = plateSize * 0.56;
+    var h = plateSize * 0.42;
+    var x = plateX + (plateSize - w) / 2;
+    var y = plateY + plateSize - h - plateSize * 0.16;
+    var r = Math.max(1.5, plateSize * 0.09);
+    var shackleR = w * 0.32;
+    var shackleStroke = Math.max(1.5, plateSize * 0.1);
+
+    ctx.strokeStyle = color;
+    ctx.lineCap = 'round';
+    ctx.lineWidth = shackleStroke;
+    ctx.beginPath();
+    ctx.arc(x + w / 2, y, shackleR, Math.PI, 0);
     ctx.stroke();
+
+    ctx.fillStyle = color;
+    roundRectPath(ctx, x, y - shackleStroke / 2, w, h + shackleStroke / 2, r);
+    ctx.fill();
   }
 
   function lockedIconData(size) {
@@ -1015,27 +1229,25 @@ function Background(protectedMemory, localMemory, settings) {
       var canvas = makeCanvas(size, size);
       var ctx = canvas.getContext('2d');
       ctx.clearRect(0, 0, size, size);
-      ctx.drawImage(bitmap, 0, 0, size, size);
+      if (bitmap) ctx.drawImage(bitmap, 0, 0, size, size);
 
-      // Bottom-right quadrant. A light halo under the red keeps the cross legible
-      // on both a light and a dark toolbar.
-      var inset = Math.round(size * 0.06);
-      var box = Math.round(size * 0.62);
-      var left = size - box + inset;
-      var top = size - box + inset;
-      var right = size - inset;
-      var bottom = size - inset;
+      // Bottom-right plate: a small white square with a dark padlock, offset so
+      // the logo underneath still reads.
+      var inset = Math.round(size * 0.04);
+      var plate = Math.round(size * 0.66);
+      var px = size - plate - inset;
+      var py = size - plate - inset;
 
-      ctx.lineCap = 'butt';
-      ctx.lineJoin = 'miter';
+      ctx.fillStyle = 'rgba(255,255,255,0.96)';
+      roundRectPath(ctx, px, py, plate, plate, Math.max(2, plate * 0.28));
+      ctx.fill();
 
-      ctx.lineWidth = Math.max(4, Math.round(size * 0.3));
-      ctx.strokeStyle = 'rgba(255,255,255,0.95)';
-      strokeCross(ctx, left, top, right, bottom);
+      // A thin border keeps the plate from melting into a white toolbar.
+      ctx.strokeStyle = 'rgba(0,0,0,0.18)';
+      ctx.lineWidth = Math.max(1, size * 0.03);
+      ctx.stroke();
 
-      ctx.lineWidth = Math.max(3, Math.round(size * 0.22));
-      ctx.strokeStyle = '#e60012';
-      strokeCross(ctx, left, top, right, bottom);
+      strokeLock(ctx, px, py, plate, '#3d4a5b');
 
       var data = ctx.getImageData(0, 0, size, size);
       lockedIconCache[size] = data;
@@ -1043,63 +1255,66 @@ function Background(protectedMemory, localMemory, settings) {
     });
   }
 
-  function applyLockedIcon(tabId) {
+  function applyLockedIconGlobal() {
     Promise.all([lockedIconData(16), lockedIconData(32)])
       .then(function (images) {
-        setIcon({ tabId: tabId, imageData: { 16: images[0], 32: images[1] } });
+        setIcon({ imageData: { 16: images[0], 32: images[1] } });
       })
       .catch(function () {});
   }
 
-  function applyNormalIcon(tabId) {
-    var manifest = chrome.runtime.getManifest();
-    var action = manifest.action || manifest.browser_action || {};
-    setIcon({ tabId: tabId, path: action.default_icon || 'assets/38x38.png' });
+  function applyNormalIconGlobal() {
+    setIcon({ path: defaultIconPath() });
   }
 
   // The badge answers one question at a glance: can this tab be filled, and with
-  // how many entries. A locked vault is a red cross on the icon - it is the state
+  // how many entries. A locked vault is a padlock on the icon - it is the state
   // the user has to act on, so it must not look like "no matches" (an empty badge).
   // Unhandled captured logins outrank everything: the orange count says "there
   // are N passwords waiting to be saved", and stays on every tab until handled.
+  //
+  // The global icon/badge is the refresh-safe channel; the tab-scoped badge only
+  // ever carries the per-site match count (and is cleared whenever the global
+  // state must show instead).
   var updateBadgeForTab = function() {
     chrome.tabs.query({active: true, currentWindow: true}, function(tabs) {
-      if (!tabs || tabs.length === 0) return;
-      var tab = tabs[0];
-      if (!tab || !tab.url || !tab.url.startsWith('http')) {
-        if (tab) {
-          applyNormalIcon(tab.id);
-          setBadgeText({ text: '', tabId: tab.id });
-        }
-        return;
-      }
+      var tab = tabs && tabs[0];
+      var tabId = tab && typeof tab.id === 'number' ? tab.id : null;
+      var isHttp = !!(tab && tab.url && tab.url.startsWith('http'));
       captureQueueFresh().then(function (queue) {
         if (queue.length > 0) {
-          applyNormalIcon(tab.id);
-          setBadgeText({ text: String(queue.length), tabId: tab.id });
-          setBadgeBackgroundColor({ color: '#f0a500', tabId: tab.id });
+          applyNormalIconGlobal();
+          setBadgeText({ text: String(queue.length) });
+          setBadgeBackgroundColor({ color: '#f0a500' });
+          if (isHttp) setBadgeText({ text: '', tabId: tabId });
           return;
         }
         // The popup ranks against the tab plus its credential-bearing frames, so the
         // badge has to use the same list or the two disagree (a login form inside an
         // iframe used to show a match in the popup with a blank badge).
-        return Promise.all([unlockedEntries(), pageUrlsForTab(tab)]).then(function(results) {
+        return Promise.all([
+          unlockedEntries(),
+          isHttp ? pageUrlsForTab(tab) : Promise.resolve([]),
+        ]).then(function(results) {
           var entries = results[0];
-          var pageUrls = results[1] || [tab.url];
           if (!entries) {
-            lockBadgeOnTab(tab.id);
+            applyLockedIconGlobal();
+            setBadgeText({ text: '' });
+            if (isHttp) setBadgeText({ text: '', tabId: tabId });
             return;
           }
+          applyNormalIconGlobal();
+          setBadgeText({ text: '' });
+          if (!isHttp) return;
+          var pageUrls = results[1] || [tab.url];
           var count = entriesForPage(entries, pageUrls).length;
           if (count > 0) {
-            applyNormalIcon(tab.id);
-            setBadgeText({ text: String(count), tabId: tab.id });
             // No text colour: Chrome picks the one with the better contrast against
             // the blue, which is what it did before this badge work existed.
-            setBadgeBackgroundColor({ color: '#4688F1', tabId: tab.id });
+            setBadgeText({ text: String(count), tabId: tabId });
+            setBadgeBackgroundColor({ color: '#4688F1', tabId: tabId });
           } else {
-            applyNormalIcon(tab.id);
-            setBadgeText({ text: '', tabId: tab.id });
+            setBadgeText({ text: '', tabId: tabId });
           }
         });
       }).catch(function() {});
@@ -1107,18 +1322,37 @@ function Background(protectedMemory, localMemory, settings) {
   };
 
   function lockBadgeOnTab(tabId) {
+    // Still used by the lock sweep on any tab whose badge must be cleared.
     setBadgeText({ text: '', tabId: tabId });
-    applyLockedIcon(tabId);
+    applyLockedIconGlobal();
   }
 
-  // Locking affects every tab at once, so stamp the cross on all of them instead
-  // of waiting for each one to be activated.
+  // Locking affects every tab at once, so repaint the global state directly
+  // instead of waiting for each tab to be activated, and clear the per-tab match
+  // badges everywhere (they would otherwise override the global state on their
+  // tabs). Pending captures still win: the orange count must survive the lock —
+  // it is the only visible hint that something waits to be saved.
   function lockBadgeOnAllTabs() {
-    chrome.tabs.query({}, function(tabs) {
-      (tabs || []).forEach(function(tab) {
-        if (tab.url && tab.url.startsWith('http')) lockBadgeOnTab(tab.id);
-      });
-    });
+    captureQueueFresh()
+      .then(function (queue) {
+        var pending = queue.length;
+        if (pending > 0) {
+          applyNormalIconGlobal();
+          setBadgeText({ text: String(pending) });
+          setBadgeBackgroundColor({ color: '#f0a500' });
+        } else {
+          applyLockedIconGlobal();
+          setBadgeText({ text: '' });
+        }
+        chrome.tabs.query({}, function (tabs) {
+          (tabs || []).forEach(function (tab) {
+            if (tab.url && tab.url.startsWith('http')) {
+              setBadgeText({ text: '', tabId: tab.id });
+            }
+          });
+        });
+      })
+      .catch(function () {});
   }
 
   chrome.tabs.onActivated.addListener(updateBadgeForTab);
@@ -1212,7 +1446,7 @@ function Background(protectedMemory, localMemory, settings) {
           }).catch(function () {});
         }).catch(function () {});
       } else {
-        // The vault is locked now: stamp the cross instead of leaving the last
+        // The vault is locked now: stamp the padlock instead of leaving the last
         // match count (or a blank badge) behind on every tab.
         protectedMemory
           .clearData('secureCache.entries')
@@ -1303,6 +1537,16 @@ function Background(protectedMemory, localMemory, settings) {
   }
 
   function clearClipboardOffscreen() {
+    // The unlock agent doubles as the clipboard page (it is a full extension
+    // page with a document), so the clear goes there whenever it is alive —
+    // Chrome allows exactly ONE offscreen document at a time.
+    if (unlockAgentCreated) {
+      return chrome.runtime
+        .sendMessage({ m: 'clearClipboard' })
+        .catch(function (e) {
+          console.warn('[clearClipboard] Offscreen clear failed:', e);
+        });
+    }
     var created = false;
 
     function close() {
@@ -1361,6 +1605,60 @@ function Background(protectedMemory, localMemory, settings) {
         console.warn('[clearClipboard] Offscreen clear failed:', e);
       })
       .then(close, close);
+  }
+
+  /*
+   * The offscreen unlock agent: a real extension page that can parse kdbx
+   * (DOM + wasm), which the service worker cannot. Created on the first
+   * in-page unlock request and kept alive afterwards; it also serves the
+   * clipboard clears (see clearClipboardOffscreen).
+   */
+  var unlockAgentCreated = false;
+
+  function createUnlockAgent() {
+    return chrome.offscreen.createDocument({
+      // A classic-script page: module scripts do not execute inside offscreen
+      // documents (the listener never registers — verified against the legacy
+      // clipboard page, which is a classic script and answers fine).
+      url: 'unlockagent.html',
+      reasons: ['DOM_PARSER', 'CLIPBOARD'],
+      justification:
+        'Parse the KDBX database (XML) for the in-page master-password unlock, and clear the clipboard after the configured expiry',
+    });
+  }
+
+  function ensureUnlockAgent() {
+    if (typeof chrome !== 'object' || !chrome.offscreen || !chrome.offscreen.createDocument) {
+      // Firefox (MV2) has no offscreen documents: the in-page dialog falls back
+      // to opening the extension popup for the unlock.
+      return Promise.reject(new Error('offscreen-unsupported'));
+    }
+    if (unlockAgentCreated) return Promise.resolve();
+    var attempt = function (retry) {
+      return createUnlockAgent().then(
+        function () {
+          unlockAgentCreated = true;
+        },
+        function (err) {
+          if (!retry) {
+            // "Only a single offscreen document may be created": the legacy
+            // clipboard page (or a stale agent) is alive. Close it and retry;
+            // a clipboard clear racing this loses its document, the next clear
+            // recreates one.
+            return chrome.offscreen.closeDocument().then(
+              function () {
+                return attempt(true);
+              },
+              function () {
+                throw err;
+              }
+            );
+          }
+          throw err;
+        }
+      );
+    };
+    return attempt(false);
   }
 
   function forgetPassword() {

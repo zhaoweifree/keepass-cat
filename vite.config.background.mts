@@ -21,7 +21,9 @@ export default defineConfig({
     outDir: r('extension/dist/background'),
     cssCodeSplit: false,
     emptyOutDir: false,
-		minify: false,
+    // Shipped builds are minified like the web bundles: the service worker's
+    // cold-start parse time is on the critical path of every badge repaint.
+    minify: isDev ? false : 'esbuild',
     sourcemap: isDev ? 'inline' : false,
     lib: {
       entry: r('background/background.js'),

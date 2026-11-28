@@ -92,13 +92,22 @@ function SecureCacheMemory(protectedMemory) {
     var settled = false;
     // If the tab query never calls back (or returns nothing) in a popup
     // window, still open a port instead of leaving every read as a miss.
+    // The wait is short: every cache read in the popup queues behind this, so a
+    // long timeout used to add a visible delay to opening the popup.
+    //
+    // Offscreen documents have no chrome.tabs at all, so the query is skipped
+    // entirely there and the plain fallback port is the connection.
     var fallback = setTimeout(function () {
       if (settled) return;
       settled = true;
       try {
         attach(chrome.runtime.connect({ name: 'secureCache' }));
       } catch (e) {}
-    }, 400);
+    }, 60);
+    if (typeof chrome === 'undefined' || !chrome.tabs || typeof chrome.tabs.query !== 'function') {
+      // The fallback timer above opens the port.
+      return;
+    }
     chrome.tabs.query({ active: true, currentWindow: true }, function (tabs) {
       if (settled) return;
       settled = true;
@@ -113,15 +122,19 @@ function SecureCacheMemory(protectedMemory) {
     });
   }
 
-  // Resolve to a live port, reconnecting/waitting briefly if one is not ready yet.
+  // Resolve to a live port, reconnecting/waiting briefly if one is not ready yet.
+  //
+  // The poll interval is short because the popup's first paint waits on the very
+  // first get(): a 100 ms tick turned a connection that lands 5 ms later into a
+  // 105 ms stall, twice per open (inline unlock check + entry list).
   function getPort() {
     if (port) return Promise.resolve(port);
     return new Promise(function (resolve) {
       var tries = 0;
       var check = function () {
         if (port) { resolve(port); return; }
-        if (++tries > 30) { resolve(null); return; } // ~3s bail
-        setTimeout(check, 100);
+        if (++tries > 100) { resolve(null); return; } // ~2s bail
+        setTimeout(check, 20);
       };
       check();
     });

@@ -21,7 +21,9 @@ export default defineConfig({
     outDir: r('extension/dist/contentScripts'),
     cssCodeSplit: false,
     emptyOutDir: false,
-		minify: false,
+    // Minified for the same reason as the background: this bundle is parsed by
+    // every page the browser loads.
+    minify: isDev ? false : 'esbuild',
     sourcemap: isDev ? 'inline' : false,
     lib: {
       entry: r('background/inject.js'),

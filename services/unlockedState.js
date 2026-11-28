@@ -59,23 +59,51 @@ function UnlockedState(keepassReference, settings, notifications) {
             // often. credentialFrameUrls only returns the frames that actually hold
             // a login form, so the popup matches the form's site without offering
             // the widget's owner's login on every page that uses it.
+            //
+            // Frames are NOT awaited here: every frame has to answer over
+            // tabs.sendMessage, and one slow frame used to keep the popup blank
+            // until the 2.5 s watchdog. `framesReady` lets the entry list wait for
+            // them (bounded by credentialFrameUrls' own timeout) instead of the
+            // unlock form.
             my.frameUrls = [];
-            var framesReady = credentialFrameUrls(my.tabId).then(function (urls) {
-              my.frameUrls = urls;
+            my.framesReady = credentialFrameUrls(my.tabId).then(
+              function (urls) {
+                my.frameUrls = urls || [];
+                return my.frameUrls;
+              },
+              function () {
+                return my.frameUrls;
+              }
+            );
+
+            var permissionCheck = new Promise(function (done) {
+              // A permissions answer is a nicety (it hides an unnecessary grant
+              // prompt), never a reason to keep the popup closed.
+              var settled = false;
+              var timer = setTimeout(function () {
+                if (settled) return;
+                settled = true;
+                done();
+              }, 400);
+              chromePromise.permissions
+                .contains({
+                  origins: [my.origin],
+                })
+                .then(function () {
+                  my.sitePermission = true;
+                })
+                .catch(function (err) {
+                  my.sitePermission = false;
+                })
+                .then(function () {
+                  if (settled) return;
+                  settled = true;
+                  clearTimeout(timer);
+                  done();
+                });
             });
 
-            var permissionCheck = chromePromise.permissions
-              .contains({
-                origins: [my.origin],
-              })
-              .then(function () {
-                my.sitePermission = true;
-              })
-              .catch(function (err) {
-                my.sitePermission = false;
-              });
-
-            Promise.all([permissionCheck, framesReady]).then(function () {
+            permissionCheck.then(function () {
               resolve();
             });
           } else {
