@@ -316,10 +316,13 @@ var filler = (function () {
     for (var i = 0; i < eventsToFire.length; i++) {
       try {
         var evt;
+        // `composed` lets the event cross a shadow boundary, so a login form
+        // inside a web component gets the same change notification as a plain
+        // one (frameworks that listen on the document never saw the fill).
         if (eventsToFire[i] === 'keydown' || eventsToFire[i] === 'keyup') {
-          evt = new KeyboardEvent(eventsToFire[i], { bubbles: true });
+          evt = new KeyboardEvent(eventsToFire[i], { bubbles: true, composed: true });
         } else {
-          evt = new Event(eventsToFire[i], { bubbles: true });
+          evt = new Event(eventsToFire[i], { bubbles: true, composed: true });
         }
         field.dispatchEvent(evt);
       } catch (e) {}

@@ -17,7 +17,12 @@
  * and React/Vue-safe writes stay in one place.
  */
 
-import { collectFields, hasVisibleFillablePasswordField, qualifiesForUsernameOnly } from './fieldDetect.js';
+import {
+  collectFields,
+  collectInputs,
+  hasVisibleFillablePasswordField,
+  qualifiesForUsernameOnly,
+} from './fieldDetect.js';
 import { showPasswordPrompt } from './passwordPrompt.js';
 
 
@@ -485,7 +490,7 @@ export function initInlineIcon() {
     for (let i = 0; i < anchors.length; i++) {
       if (anchors[i].value) return true;
     }
-    const inputs = document.getElementsByTagName('input');
+    const inputs = collectInputs(document);
     for (let j = 0; j < inputs.length; j++) {
       const field = inputs[j];
       if ((field.getAttribute('type') || '').toLowerCase() !== 'password') continue;

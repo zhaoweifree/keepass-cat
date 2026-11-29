@@ -6,6 +6,8 @@
       "test-capture-sameurl.cjs",
       "test-capture-dedupe.cjs",
       "test-capture-twostep.cjs",
+      "test-capture-epic.cjs",
+      "test-capture-shadow.cjs",
       "test-unlock-agent.cjs"
     ],
     "full": [
@@ -14,6 +16,8 @@
       "test-capture-sameurl.cjs",
       "test-capture-dedupe.cjs",
       "test-capture-twostep.cjs",
+      "test-capture-epic.cjs",
+      "test-capture-shadow.cjs",
       "test-unlock-agent.cjs",
       "test-group.cjs",
       "test-saveprompt.cjs",

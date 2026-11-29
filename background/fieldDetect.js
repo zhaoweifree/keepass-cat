@@ -19,6 +19,37 @@ function autocompleteTokens(field) {
 }
 
 /*
+ * Every root this frame may read: the document plus every OPEN shadow root
+ * below it, recursively. Web-component logins (Salesforce, ServiceNow, Lit and
+ * Polymer apps) keep their fields in there, and `document.getElementsByTagName`
+ * never reaches them — which is why such pages used to get neither the icon nor
+ * a save prompt. Closed roots stay invisible to a content script; only
+ * chrome.debugger could read them, and that is the one gap a real browser
+ * password manager keeps.
+ */
+export function collectRoots(doc) {
+  var roots = [doc || document];
+  for (var i = 0; i < roots.length; i++) {
+    var hosts = roots[i].querySelectorAll('*');
+    for (var j = 0; j < hosts.length; j++) {
+      if (hosts[j].shadowRoot) roots.push(hosts[j].shadowRoot);
+    }
+  }
+  return roots;
+}
+
+/* Inputs from the document and every open shadow root below it. */
+export function collectInputs(doc) {
+  var roots = collectRoots(doc);
+  var out = [];
+  for (var i = 0; i < roots.length; i++) {
+    var list = roots[i].querySelectorAll('input');
+    for (var j = 0; j < list.length; j++) out.push(list[j]);
+  }
+  return out;
+}
+
+/*
  * Password inputs that are far too small to be usable. Some sites park a
  * 32x2 "current-password" input next to the real field so password managers
  * fill the decoy and never see the login (smzdm.com's login modal does this,
@@ -28,9 +59,37 @@ function autocompleteTokens(field) {
 var MIN_PASSWORD_WIDTH = 40;
 var MIN_PASSWORD_HEIGHT = 8;
 
+/*
+ * Fields parked outside the document. `isVisible()` only asks for a non-zero
+ * size and opacity, so the classic `position:absolute; left:-9999px` bait looks
+ * perfectly visible to it. Epic Games ships its password input that way on the
+ * e-mail step (rect.left === -9595), which made that step count as a password
+ * step: the account was never remembered for the next page, and the inline icon
+ * skipped the e-mail field because a "visible" password already existed.
+ *
+ * An element is off-page when its box does not reach into the document at all
+ * (entirely above or left of the origin). Elements merely below the fold keep
+ * positive coordinates and still count, so a login form further down a long
+ * page is unaffected.
+ */
+export function isOffscreenField(field) {
+  if (!field || typeof field.getBoundingClientRect !== 'function') return false;
+  var rect = field.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return true;
+  var win = (field.ownerDocument && field.ownerDocument.defaultView) || window;
+  // Document coordinates, not viewport ones: a field scrolled above the
+  // viewport has a negative top and is still a perfectly usable field.
+  var left = rect.left + (win.scrollX || 0);
+  var top = rect.top + (win.scrollY || 0);
+  return left + rect.width <= 0 || top + rect.height <= 0;
+}
+
 export function isDecoyPasswordField(field) {
   if ((field.getAttribute('type') || '').toLowerCase() !== 'password') return false;
-  return field.offsetWidth < MIN_PASSWORD_WIDTH || field.offsetHeight < MIN_PASSWORD_HEIGHT;
+  if (field.offsetWidth < MIN_PASSWORD_WIDTH || field.offsetHeight < MIN_PASSWORD_HEIGHT) {
+    return true;
+  }
+  return isOffscreenField(field);
 }
 
 // A password input the page did NOT mark new-password is a genuine
@@ -42,7 +101,7 @@ export function isDecoyPasswordField(field) {
 // treated as usable. Document-wide by design, like the email-ish evidence
 // check below.
 export function hasGenuineCurrentPasswordField(doc) {
-  var inputs = (doc || document).getElementsByTagName('INPUT');
+  var inputs = collectInputs(doc);
   for (var i = 0; i < inputs.length; i++) {
     var field = inputs[i];
     if ((field.getAttribute('type') || '').toLowerCase() !== 'password') continue;
@@ -91,7 +150,7 @@ export function isFillableField(field, doc) {
 // rendered; sign-up/registration steps have a visible one and must not get the
 // username filled.
 export function hasVisibleFillablePasswordField(doc) {
-  var inputs = (doc || document).getElementsByTagName('INPUT');
+  var inputs = collectInputs(doc);
   for (var i = 0; i < inputs.length; i++) {
     var field = inputs[i];
     if ((field.getAttribute('type') || '').toLowerCase() !== 'password') continue;
@@ -167,6 +226,15 @@ export function isElementInViewport(el, win) {
   );
 }
 
+/* The focused element, following the focus into open shadow roots. */
+function activeField(doc) {
+  var active = doc.activeElement;
+  while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+    active = active.shadowRoot.activeElement;
+  }
+  return active;
+}
+
 /*
  * The one pass over the page both callers use.
  *
@@ -182,10 +250,10 @@ export function collectFields(doc, win) {
   var priorityPair = null;
   var usernameCandidates = [];
 
-  var inputList = Array.from(document_.getElementsByTagName('INPUT'));
+  var inputList = collectInputs(document_);
 
   // Method 1 - based on focused field (the thing your cursor is in)
-  var activeElem = document_.activeElement;
+  var activeElem = activeField(document_);
   var focusedIndex = inputList.indexOf(activeElem);
   if (inputList.length && focusedIndex >= 0 && isFillableField(activeElem, document_)) {
     var pair = {},

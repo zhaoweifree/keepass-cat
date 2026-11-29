@@ -17,7 +17,11 @@
 import { isVisible } from '@/lib/utils.js';
 import {
   collectFields,
+  collectInputs,
+  collectRoots,
+  isDecoyPasswordField,
   isFillableField,
+  isOffscreenField,
   isUsernameCandidate,
   qualifiesForUsernameOnly,
 } from './fieldDetect.js';
@@ -111,7 +115,9 @@ function onFormSubmit(event) {
 
 function onKeyDown(event) {
   if (!event || event.key !== 'Enter') return;
-  var field = event.target;
+  // Same retargeting problem as onClick: inside a shadow root the document sees
+  // the host as the target, so the real input comes from the composed path.
+  var field = (event.composedPath && event.composedPath()[0]) || event.target;
   if (!field || field.tagName !== 'INPUT') return;
   if (!field.value) return;
   var type = (field.getAttribute('type') || '').toLowerCase();
@@ -190,10 +196,21 @@ function isSubmitControl(node) {
 }
 
 function onClick(event) {
-  var node = event && event.target;
-  if (!node || !node.closest) return;
-  for (var cur = node; cur && cur !== document.documentElement; cur = cur.parentElement) {
-    if (cur.nodeType !== 1) continue;
+  /*
+   * composedPath(), not the DOM parent chain: a click inside an open shadow root
+   * is retargeted at the boundary, so `event.target` is the host element and
+   * walking parentElement never reaches the login button. `submit` is not a
+   * composed event, but the click or Enter that causes it is — this is what
+   * makes web-component logins capturable without a per-shadow-root listener.
+   */
+  var path = event && event.composedPath ? event.composedPath() : null;
+  if (!path || !path.length) {
+    path = [];
+    for (var n = event && event.target; n; n = n.parentElement) path.push(n);
+  }
+  for (var i = 0; i < path.length; i++) {
+    var cur = path[i];
+    if (!cur || cur.nodeType !== 1) continue;
     var tag = cur.tagName.toLowerCase();
     // Stop at the container: a `<form class="login-form">` or a label is not
     // a submit button, whatever its class name says.
@@ -251,20 +268,7 @@ function collectCapturedCredentials() {
       }
     }
   }
-  if (!username) {
-    var inputs = Array.from(document.getElementsByTagName('INPUT'));
-    for (var m = 0; m < inputs.length; m++) {
-      var field = inputs[m];
-      if (!field.value) continue;
-      var type = (field.getAttribute('type') || '').toLowerCase();
-      if (type === 'password' || type === 'hidden') continue;
-      if (!isFillableField(field, document)) continue;
-      if (isUsernameCandidate(field)) {
-        username = field.value;
-        break;
-      }
-    }
-  }
+  if (!username) username = pageIdentifier(passwordField);
   // Password step of a two-step login: the account is only posted, never shown.
   // The background falls back to the account remembered from the previous step
   // when even this is empty.
@@ -312,7 +316,7 @@ function collectIdentifier() {
  * usually carries an opaque token, which must never become a username.
  */
 function hiddenIdentifier() {
-  var inputs = Array.from(document.getElementsByTagName('INPUT'));
+  var inputs = collectInputs(document);
   for (var i = 0; i < inputs.length; i++) {
     var field = inputs[i];
     if ((field.getAttribute('type') || '').toLowerCase() !== 'hidden') continue;
@@ -326,6 +330,44 @@ function hiddenIdentifier() {
   return '';
 }
 
+/*
+ * The account the page prints back, even when it cannot be edited. A password
+ * step usually shows the address it is signing in with and marks the input
+ * readonly (Epic Games renders it that way). Readonly/disabled fields are
+ * excluded from *filling*, but reading them is what a browser password manager
+ * does — and without it the entry is filed with an empty username.
+ *
+ * The password field's own form is searched first so an unrelated newsletter or
+ * search box elsewhere on the page can never supply the account.
+ */
+function pageIdentifier(passwordField) {
+  var form = passwordField && passwordField.form ? passwordField.form : null;
+  if (form) {
+    var scoped = accountFromInputs(form.getElementsByTagName('INPUT'));
+    if (scoped) return scoped;
+  }
+  return accountFromInputs(collectInputs(document));
+}
+
+function accountFromInputs(inputs) {
+  var readonlyMatch = '';
+  for (var i = 0; i < inputs.length; i++) {
+    var field = inputs[i];
+    if (!field.value) continue;
+    var type = (field.getAttribute('type') || '').toLowerCase();
+    if (type === 'password' || type === 'hidden' || type === 'search') continue;
+    if (!isVisible(field) || isOffscreenField(field)) continue;
+    if (!isUsernameCandidate(field)) continue;
+    var value = String(field.value).trim().slice(0, 512);
+    if (!value) continue;
+    // An editable field is what the user actually typed; a readonly one is the
+    // page echoing it back for the second step.
+    if (isFillableField(field, document)) return value;
+    if (!readonlyMatch) readonlyMatch = value;
+  }
+  return readonlyMatch;
+}
+
 /* Remember which account is being signed in with; never prompts anything. */
 function armIdentifier() {
   var user = collectIdentifier();
@@ -337,9 +379,21 @@ function armIdentifier() {
   send({ m: 'captureIdentifier', u: user, top: window.top === window });
 }
 
+/*
+ * The password field a human could actually type into. Off-screen inputs (the
+ * `left:-9999px` bait password managers are fed) and placeholder-sized decoys
+ * are excluded: counting them made a page that only asks for an e-mail look
+ * like a password step, which is exactly how Epic Games' login lost its account.
+ */
 function visiblePasswordInputs() {
-  return Array.from(document.querySelectorAll('input[type="password"]')).filter(function (input) {
-    return isVisible(input);
+  var roots = collectRoots(document);
+  var inputs = [];
+  for (var i = 0; i < roots.length; i++) {
+    var list = roots[i].querySelectorAll('input[type="password"]');
+    for (var j = 0; j < list.length; j++) inputs.push(list[j]);
+  }
+  return inputs.filter(function (input) {
+    return isVisible(input) && !isDecoyPasswordField(input);
   });
 }
 

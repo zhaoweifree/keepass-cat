@@ -234,6 +234,43 @@ check(
     /isDecoyPasswordField\(field\)\) continue;/.test(fieldDetect)
 );
 /*
+ * --- off-screen fields: Epic Games parks its password input at left:-9595 ---
+ * Such an input has a size and opacity, so isVisible() alone calls it visible;
+ * that made an e-mail-only step look like a password step and cost both the
+ * remembered account and the inline icon.
+ */
+check(
+  'off-screen password inputs are treated as decoys',
+  /function isOffscreenField/.test(fieldDetect) &&
+    /left \+ rect\.width <= 0/.test(fieldDetect) &&
+    /return isOffscreenField\(field\);/.test(fieldDetect) &&
+    /isVisible\(input\) && !isDecoyPasswordField\(input\)/.test(capture)
+);
+check(
+  'the password step reuses the account the page prints back',
+  /function pageIdentifier/.test(capture) &&
+    /accountFromInputs/.test(capture) &&
+    /pageIdentifier\(passwordField\)/.test(capture)
+);
+/*
+ * --- web-component logins: the form lives in an open shadow root ----------
+ * `document.getElementsByTagName` cannot see into a shadow root, `submit` is not
+ * composed, and at the document boundary a click is retargeted to the host — so
+ * detection has to read every root and follow composedPath().
+ */
+check(
+  'open shadow roots are read, not just the document',
+  /function collectRoots/.test(fieldDetect) &&
+    /\.shadowRoot\b/.test(fieldDetect) &&
+    /roots\[i\]\.querySelectorAll\('input'\)/.test(fieldDetect) &&
+    /collectInputs\(document_\)/.test(fieldDetect)
+);
+check(
+  'clicks and Enter inside a shadow root are followed',
+  /event\.composedPath \? event\.composedPath\(\)/.test(capture) &&
+    /event\.composedPath\(\)\[0\]/.test(capture)
+);
+/*
  * --- two-step logins: account on one page, password on the next -----------
  * accounts.google.com submits the identifier, navigates to
  * /signin/challenge/pwd, and that page renders no account field at all.
