@@ -653,6 +653,8 @@ function Background(protectedMemory, localMemory, settings) {
               cancelButton: i18n.t('Cancel'),
               unlocking: i18n.t('Unlocking database...'),
               unlockError: i18n.t('Wrong master password.'),
+              showPassword: i18n.t('Show password'),
+              hidePassword: i18n.t('Hide password'),
               unlockNoDatabase: i18n.t('No database is configured. Choose one in the extension first.'),
               unlockGenericError: i18n.t('Could not unlock here. Try again from the extension popup.'),
             },

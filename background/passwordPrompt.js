@@ -85,10 +85,26 @@ export function showPasswordPrompt(options) {
     '.head b{font-size:15px;font-weight:600}' +
     '.site{margin:0 0 12px;color:#6b7280;font-size:12.5px;white-space:nowrap;' +
     'overflow:hidden;text-overflow:ellipsis}' +
+    '.pw-row{position:relative;display:block}' +
     '.pw{all:unset;display:block;box-sizing:border-box;width:100%;' +
-    'height:38px;padding:0 10px;border-radius:6px;font-size:14px;' +
+    'height:38px;padding:0 38px 0 10px;border-radius:6px;font-size:14px;' +
     'border:1px solid #cfd6e0;background:#fff;color:#2c3e50}' +
     '.pw:focus{border-color:#4688f1;outline:none;box-shadow:0 0 0 3px rgba(70,136,241,.18)}' +
+    // Edge adds its own reveal button inside password inputs (::-ms-reveal) and
+    // Chrome an autofill key icon: both would sit next to our eye and look like
+    // a duplicate control. Hide them so there is exactly one toggle.
+    '.pw::-ms-reveal,.pw::-ms-clear{display:none}' +
+    '.pw::-webkit-credentials-auto-fill-button{display:none!important;' +
+    'visibility:hidden;pointer-events:none}' +
+    // Show/hide toggle: a real button so it is reachable by keyboard, sized to
+    // the input's height so it never changes the card's layout.
+    '.pw-eye{all:unset;position:absolute;right:3px;top:50%;transform:translateY(-50%);' +
+    'display:flex;align-items:center;justify-content:center;width:32px;height:32px;padding:0;' +
+    'border-radius:6px;cursor:pointer;color:#7b8794}' +
+    '.pw-eye:hover{background:rgba(70,136,241,.12);color:#4688f1}' +
+    '.pw-eye:focus-visible{outline:2px solid #4688f1;outline-offset:-1px}' +
+    '.pw-eye svg{display:block;width:18px;height:18px;fill:none;stroke:currentColor;' +
+    'stroke-width:2;stroke-linecap:round;stroke-linejoin:round}' +
     '.err{margin:8px 0 0;color:#c0392b;font-size:12.5px;min-height:16px;word-break:break-word}' +
     '.busy{margin:8px 0 0;color:#6b7280;font-size:12.5px;min-height:16px}' +
     '.row{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}' +
@@ -105,6 +121,8 @@ export function showPasswordPrompt(options) {
     'box-shadow:0 12px 40px rgba(0,0,0,.55)}' +
     '.site{color:#9aa0a6}' +
     '.pw{background:#1f1f1f;border-color:#555;color:#e0e0e0}' +
+    '.pw-eye{color:#9aa0a6}' +
+    '.pw-eye:hover{background:rgba(70,136,241,.22);color:#8ab4f8}' +
     '.err{color:#ff8a80}' +
     '.busy{color:#9aa0a6}' +
     '.btn-cancel{color:#9aa0a6;border-color:#4a4a4a;background:transparent}' +
@@ -157,12 +175,56 @@ export function showPasswordPrompt(options) {
   hint.setAttribute('translate', 'no');
   card.appendChild(hint);
 
+  var ICON_SHOW =
+    '<svg viewBox="0 0 24 24" aria-hidden="true">' +
+    '<path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/>' +
+    '<circle cx="12" cy="12" r="3"/></svg>';
+  var ICON_HIDE =
+    '<svg viewBox="0 0 24 24" aria-hidden="true">' +
+    '<path d="M17.94 17.94A10.7 10.7 0 0 1 12 19c-7 0-11-7-11-7a18.4 18.4 0 0 1 5.06-5.94"/>' +
+    '<path d="M9.9 4.24A10.9 10.9 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/>' +
+    '<path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><path d="M1 1l22 22"/></svg>';
+
+  var pwRow = document.createElement('div');
+  pwRow.className = 'pw-row';
+
   var input = document.createElement('input');
   input.className = 'pw';
   input.type = 'password';
   input.autocomplete = 'off';
   input.setAttribute('translate', 'no');
-  card.appendChild(input);
+  pwRow.appendChild(input);
+
+  var eye = document.createElement('button');
+  eye.type = 'button';
+  eye.className = 'pw-eye';
+  eye.innerHTML = ICON_SHOW;
+  pwRow.appendChild(eye);
+  card.appendChild(pwRow);
+
+  var plainVisible = false;
+  function applyVisibility(next) {
+    plainVisible = next;
+    input.type = plainVisible ? 'text' : 'password';
+    var text = plainVisible
+      ? labels.hidePassword || 'Hide password'
+      : labels.showPassword || 'Show password';
+    eye.setAttribute('aria-label', text);
+    eye.setAttribute('title', text);
+    eye.setAttribute('aria-pressed', plainVisible ? 'true' : 'false');
+    eye.innerHTML = plainVisible ? ICON_HIDE : ICON_SHOW;
+    // Mirrored on the host so automated tests can observe the state without a
+    // page-side handle to the input (the shadow root is closed).
+    host.setAttribute('data-keepass-cat-plain', plainVisible ? 'true' : 'false');
+    // Keep the caret where it was: toggling the type resets selection in some
+    // browsers, and the user is usually mid-typing when they click the eye.
+    try {
+      input.focus();
+      var end = input.value.length;
+      input.setSelectionRange(end, end);
+    } catch (e) {}
+  }
+  applyVisibility(false);
 
   var err = document.createElement('div');
   err.className = 'err';
@@ -202,9 +264,11 @@ export function showPasswordPrompt(options) {
     busy.style.display = on ? 'block' : 'none';
     err.textContent = '';
     host.setAttribute('data-keepass-cat-error', '');
+    input.removeAttribute('aria-invalid');
     input.disabled = on;
     go.disabled = on;
     cancel.disabled = on;
+    eye.disabled = on;
     if (!on) input.focus();
   }
 
@@ -245,6 +309,7 @@ export function showPasswordPrompt(options) {
       // Mirrored on the host (outside the closed shadow root) so automated
       // tests can observe the state without a page-side handle to the input.
       host.setAttribute('data-keepass-cat-error', err.textContent);
+      input.setAttribute('aria-invalid', 'true');
       input.select();
     });
   }
@@ -254,6 +319,9 @@ export function showPasswordPrompt(options) {
     // document would otherwise swallow Enter typed into the page's own form.
     var path = event.composedPath ? event.composedPath() : [];
     if (path.indexOf(host) < 0) return;
+    // Enter/Space on the eye button belongs to the button (it would otherwise
+    // submit the password): let the browser turn it into a click.
+    if (path.indexOf(eye) >= 0) return;
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
@@ -275,9 +343,22 @@ export function showPasswordPrompt(options) {
     event.stopPropagation();
     close();
   });
+  eye.addEventListener('click', function (event) {
+    event.preventDefault();
+    event.stopPropagation();
+    applyVisibility(!plainVisible);
+  });
   // The page must not see the keystrokes typed into the dialog's input.
   input.addEventListener('keydown', function (event) {
     event.stopPropagation();
+  });
+  // Typing again is an implicit retry: drop the old "wrong password" line
+  // instead of leaving a stale error above the field the user is editing.
+  input.addEventListener('input', function () {
+    if (!err.textContent) return;
+    err.textContent = '';
+    host.setAttribute('data-keepass-cat-error', '');
+    input.removeAttribute('aria-invalid');
   });
   input.addEventListener('keyup', function (event) {
     event.stopPropagation();

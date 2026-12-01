@@ -552,7 +552,7 @@ const zhCN: Record<string, string> = {
   'Master password for {0}': '「{0}」的主密码',
   'Enter the master password to fill the password field.': '输入主密码后将填充该账号的密码。',
   'Unlock and fill': '解锁并填充',
-  'Wrong master password.': '主密码错误。',
+  'Wrong master password.': '密码输入错误，请重新输入。',
   'No database is configured. Choose one in the extension first.': '尚未配置密码库，请先在扩展中选择数据库。',
   'Could not unlock here. Try again from the extension popup.': '无法在此处解锁，请在扩展弹窗中重试。',
 };

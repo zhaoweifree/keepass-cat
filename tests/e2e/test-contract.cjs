@@ -176,6 +176,19 @@ check(
     /providerKey/.test(prompt) &&
     zh.includes("'No database is configured. Choose one in the extension first.'")
 );
+check(
+  'the prompt can reveal the typed master password',
+  /className = 'pw-eye'/.test(prompt) &&
+    /data-keepass-cat-plain/.test(prompt) &&
+    /input\.type = plainVisible \? 'text' : 'password'/.test(prompt) &&
+    /applyVisibility\(!plainVisible\)/.test(prompt) &&
+    /showPassword: i18n\.t\('Show password'\)/.test(backgroundSources) &&
+    /hidePassword: i18n\.t\('Hide password'\)/.test(backgroundSources)
+);
+check(
+  'a wrong master password asks the user to type it again',
+  /unlockError/.test(prompt) && zh.includes("'Wrong master password.': '密码输入错误，请重新输入。'")
+);
 
 /* --- login capture: success detection must not require rare signals --- */
 check(
