@@ -118,10 +118,25 @@ export function createForgetStuff(deps) {
     emptyClipboardWithDom();
   }
 
-  function forgetPassword() {
-    // The cache key belongs to settings: a database is stored under its
-    // cacheId, not just its title, so composing the key here would drift.
-    return settings.getCurrentMasterPasswordCacheKey().then(protectedMemory.clearData);
+  /*
+   * Locking is one action: the remembered master key, the persistent copy of
+   * it and the decrypted entry mirror all go together. Clearing only the key
+   * left the mirror behind, and clearing only the mirror (what the old
+   * one-minute sweep did) left a vault that looked locked but unlocked itself
+   * in silence forever.
+   */
+  function lockVault(key) {
+    return settings
+      .getCurrentMasterPasswordCacheKey()
+      .then(function (current) {
+        var sameDatabase = !current || current === key;
+        var tasks = [protectedMemory.clearData(key), localMemory.clearData(key)];
+        if (sameDatabase) tasks.push(protectedMemory.clearData('secureCache.entries'));
+        return Promise.all(tasks).then(function () {
+          if (sameDatabase) lockBadgeOnAllTabs();
+        });
+      })
+      .catch(function () {});
   }
 
   function forgetStuff() {
@@ -180,10 +195,43 @@ export function createForgetStuff(deps) {
       }
 
       function lockTimedVault() {
-        return protectedMemory
-          .clearData('secureCache.entries')
-          .then(function () {
-            lockBadgeOnAllTabs();
+        /*
+         * A timed setting must NOT clear the entry mirror here.
+         *
+         * This runs on the one-minute alarm, and the mirror is what the badge,
+         * autofill, the inline icon and login capture read. Wiping it on every
+         * tick made "lock after 5 minutes / 1 hour / 8 hours" behave like
+         * "lock after one minute" for everything outside the popup: the badge
+         * went locked, capture thought the vault was closed, while the master
+         * key was still cached for the full interval.
+         *
+         * The only thing a timed setting has to do on each tick is make sure
+         * the cached key has a real deadline. Expiry itself is handled by the
+         * sweep below, which locks key + mirror together.
+         */
+        var periodMinutes =
+          typeof items.rememberPeriod === 'number' && items.rememberPeriod > 0
+            ? items.rememberPeriod
+            : 1;
+        return settings
+          .getCurrentMasterPasswordCacheKey()
+          .then(function (key) {
+            if (!key) return;
+            return settings.getAllForgetTimes().then(function (allTimes) {
+              var deadline = allTimes[key];
+              // A future deadline is the normal case; a past one is the sweep's
+              // job (this tick), so leave both alone to avoid re-arming a lock.
+              if (typeof deadline === 'number' && deadline > 0) return;
+              return protectedMemory.getData(key).then(function (pw) {
+                if (pw === undefined || pw === null || pw === '') return;
+                // -1/-2 ("never lock" left over from a previous setting) or no
+                // deadline at all would keep the key forever. Start the clock
+                // now, and drop the persistent copy so the deadline is real.
+                return localMemory.clearData(key).then(function () {
+                  return settings.setForgetTime(key, Date.now() + periodMinutes * 60000);
+                });
+              });
+            });
           })
           .catch(function () {});
       }
@@ -216,7 +264,7 @@ export function createForgetStuff(deps) {
                       break;
                     default:
                       if (key.indexOf('password') >= 0) {
-                        forgetPassword().then(function () {
+                        lockVault(key).then(function () {
                           // The user sees the vault lock, not the cached-key expiry
                           // that caused it. Name the state they must act on.
                           pushNotification(i18n.t('Keepass Cat is locked'), 'expiration');
@@ -244,7 +292,9 @@ export function createForgetStuff(deps) {
 
   chrome.runtime.onStartup.addListener(forgetStuff);
   chrome.alarms.onAlarm.addListener(function (alarm) {
-    if (alarm.name == 'forgetStuff' || alarm.name == 'clearClipboard') {
+    // lockVaultAt is the one-shot the popup arms for the exact deadline; the
+    // sweep below still decides whether anything has actually expired.
+    if (alarm.name == 'forgetStuff' || alarm.name == 'clearClipboard' || alarm.name == 'lockVaultAt') {
       forgetStuff();
       updateBadge();
       return;

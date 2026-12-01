@@ -389,6 +389,31 @@ check(
 );
 
 check(
+  'a timed lock keeps the entry mirror until the master key deadline expires',
+  // The one-minute sweep used to clear the mirror on every tick, which turned
+  // "lock after 5 minutes / 1 hour / 8 hours" into "lock after one minute" for
+  // the badge, autofill and login capture.
+  !/lockTimedVault\(\)\s*\{[^}]*?clearData\('secureCache\.entries'\)/.test(forget) &&
+    /var periodMinutes =/.test(forget) &&
+    /settings\.setForgetTime\(key, Date\.now\(\) \+ periodMinutes \* 60000\)/.test(forget) &&
+    /function lockVault\(key\)/.test(forget) &&
+    /lockVault\(key\)\.then/.test(forget) &&
+    /'lockVaultAt'/.test(forget)
+);
+
+check(
+  'the popup arms an exact one-shot alarm for the auto-lock deadline',
+  /chrome\.alarms\.create\('lockVaultAt', \{ when: forgetTime \}\)/.test(read('services/settings.js')) &&
+    /chrome\.alarms\.clear\('lockVaultAt'\)/.test(read('services/settings.js'))
+);
+
+check(
+  'changing the auto-lock setting re-arms the key that is already cached',
+  /exports\.rearmAutoLock = function/.test(read('services/settings.js')) &&
+    /rearmAutoLock\(this\.autoLockPeriod\)/.test(read('src/components/AdvancedSettings.vue'))
+);
+
+check(
   'the offscreen unlock agent writes the mirror through saveEntries too',
   /saveEntries\(fresh\)/.test(read('background/unlockAgent.js')) &&
     !/secureCache\.save\(/.test(read('background/unlockAgent.js'))

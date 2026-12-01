@@ -61,7 +61,11 @@ export default {
   methods: {
     isFirefox: isFirefox,
     saveAutoLockPeriod() {
-      this.settings.getSetDefaultRememberPeriod(this.autoLockPeriod);
+      // Persist first, then apply it to the key that is already cached: the
+      // stored value alone only takes effect on the next unlock.
+      this.settings.getSetDefaultRememberPeriod(this.autoLockPeriod).then(() => {
+        this.settings.rearmAutoLock(this.autoLockPeriod);
+      });
     },
     saveAutofillShortcut() {
       chrome.storage.local.set({ autofillShortcut: this.autofillShortcut });

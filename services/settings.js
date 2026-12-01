@@ -175,9 +175,68 @@ function Settings(secureCache) {
         });
       }
       return savePromise.then(() => {
-        return exports.setForgetTime(key, forgetTime);
+        return exports.setForgetTime(key, forgetTime).then((result) => {
+          /*
+           * Lock exactly at the deadline. The periodic sweep only ticks once a
+           * minute, so a one-minute setting could stay unlocked for nearly two
+           * and an eight-hour one drifted as well. The sweep still runs (it is
+           * what locks if this alarm is missed, e.g. the browser was closed),
+           * this one-shot just removes the granularity.
+           */
+          if (typeof chrome === 'undefined' || !chrome.alarms) return result;
+          try {
+            if (forgetTime > 0) {
+              chrome.alarms.create('lockVaultAt', { when: forgetTime });
+            } else {
+              chrome.alarms.clear('lockVaultAt');
+            }
+          } catch (e) {
+            // An alarm failure must never fail the unlock itself.
+            console.warn('[cacheMasterPassword] lock alarm failed:', e);
+          }
+          return result;
+        });
       });
     });
+  };
+
+  /*
+   * Applies a new auto-lock period to the key that is ALREADY cached.
+   *
+   * Changing the setting only rewrote the stored period, so a vault unlocked
+   * with "8 hours" kept its 8-hour deadline after the user picked "5 minutes"
+   * (and a "never lock" key kept -1 forever after switching to a timed value).
+   * The new period has to take effect on the live key, not just the next unlock.
+   */
+  exports.rearmAutoLock = function (period) {
+    if (!secureCache || typeof secureCache.get !== 'function') return Promise.resolve();
+    return exports
+      .getCurrentMasterPasswordCacheKey()
+      .then((key) => {
+        if (!key) return;
+        return secureCache.get(key).then((pw) => {
+          if (pw === undefined || pw === null) return;
+          if (period === -1 || period === -2) {
+            // Never lock: keep a persistent copy so a browser restart keeps it.
+            return secureCache
+              .save(key, pw, 'local')
+              .then(() => exports.setForgetTime(key, -1))
+              .then(() => {
+                if (chrome.alarms) chrome.alarms.clear('lockVaultAt');
+              });
+          }
+          const forgetTime = Date.now() + Math.max(1, period) * 60000;
+          return secureCache
+            .clear(key, 'local')
+            .then(() => exports.setForgetTime(key, forgetTime))
+            .then(() => {
+              if (chrome.alarms) chrome.alarms.create('lockVaultAt', { when: forgetTime });
+            });
+        });
+      })
+      .catch((e) => {
+        console.warn('[rearmAutoLock] failed:', e);
+      });
   };
 
   /*
