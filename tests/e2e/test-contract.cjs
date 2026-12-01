@@ -331,6 +331,19 @@ check(
     /openUnlockWindow\(\)/.test(backgroundSources)
 );
 
+const popupJs = read('src/popup.js');
+const popupHtml = read('src/popup.html');
+check(
+  'the unlock window sizes itself to its content without window scrollbars',
+  /dist\/popup\.html\?unlockWindow=1/.test(backgroundSources) &&
+    /URLSearchParams\(window\.location\.search\)/.test(popupJs) &&
+    /classList\.add\('unlock-window'\)/.test(popupJs) &&
+    /ResizeObserver/.test(popupJs) &&
+    /chrome\.windows\.update\(/.test(popupJs) &&
+    /html\.unlock-window/.test(popupHtml) &&
+    /overflow: hidden !important/.test(popupHtml)
+);
+
 check(
   'the normal toolbar icon path is relative to the extension root',
   /String\(path\)\.replace\(\/\^\\\/\/, ''\)/.test(read('background/badge.js'))
@@ -366,6 +379,19 @@ check(
     /slimEntries\(entries\)/.test(cacheMemory) &&
     /storageType === 'local'/.test(cacheMemory) &&
     !/secureCache\.save\('secureCache\.entries'/.test(mirrorWriters)
+);
+
+check(
+  'never-lock restore keeps the session mirror slim and ignores stale deadlines',
+  /slimEntries/.test(forget) &&
+    /setData\('secureCache\.entries', slimEntries\(entries\)\)/.test(forget) &&
+    /neverLock && key\.indexOf\('password'\) >= 0/.test(forget)
+);
+
+check(
+  'the offscreen unlock agent writes the mirror through saveEntries too',
+  /saveEntries\(fresh\)/.test(read('background/unlockAgent.js')) &&
+    !/secureCache\.save\(/.test(read('background/unlockAgent.js'))
 );
 
 check(

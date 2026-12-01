@@ -1097,7 +1097,10 @@ function Background(protectedMemory, localMemory, settings) {
     return new Promise(function (resolve, reject) {
       chrome.windows.create(
         {
-          url: chrome.runtime.getURL('dist/popup.html'),
+          // The page detects this flag and resizes its own window to the
+          // rendered content. A fixed 430x660 window looked oversized on the
+          // short unlock form and still grew scrollbars on longer forms.
+          url: chrome.runtime.getURL('dist/popup.html?unlockWindow=1'),
           type: 'popup',
           width: 430,
           height: 660,

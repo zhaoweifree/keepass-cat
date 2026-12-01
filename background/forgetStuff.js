@@ -6,6 +6,7 @@
  * Alarm names (`forgetStuff`, `clearClipboard`) and every trigger are kept.
  */
 import { RESUME_TTL_MS } from '@/lib/constants.js';
+import { slimEntries } from '@/lib/mirrorEntries.js';
 
 export function createForgetStuff(deps) {
   var protectedMemory = deps.protectedMemory;
@@ -142,73 +143,102 @@ export function createForgetStuff(deps) {
       })
       .catch(function () {});
 
+    // Read the lock setting FIRST and chain everything behind it. The old
+    // version fired the local restore and the forgetTimes sweep in parallel,
+    // so a stale password deadline could clear the freshly restored key —
+    // "Never lock" then locked on the next one-minute alarm.
     chrome.storage.local.get('rememberPeriod', function (items) {
       // -2 is the legacy "forever" value; -1 is the current "never lock".
-      if (items.rememberPeriod === -2 || items.rememberPeriod === -1) {
+      var neverLock = items.rememberPeriod === -2 || items.rememberPeriod === -1;
+
+      function restoreNeverLock() {
         console.log('[forgetStuff] Never-lock mode, restoring cache from local');
-        localMemory.getData('secureCache.entries').then(function (raw) {
-          if (raw) {
-            var entries = localMemory.deserialize(raw);
-            if (entries && entries.length > 0) {
-              protectedMemory.setData('secureCache.entries', entries);
-            }
-          }
-        }).catch(function () {});
-        settings.getCurrentMasterPasswordCacheKey().then(function (key) {
-          if (!key) return;
-          return localMemory.getData(key).then(function (raw) {
-            if (raw) {
-              protectedMemory.setData(key, localMemory.deserialize(raw));
-            }
-          }).catch(function () {});
-        }).catch(function () {});
-      } else {
-        protectedMemory
+        return localMemory
+          .getData('secureCache.entries')
+          .then(function (raw) {
+            if (!raw) return;
+            var entries = typeof raw === 'string' ? localMemory.deserialize(raw) : raw;
+            if (!entries || !entries.length) return;
+            // storage.session is capped at 1 MB before Chromium 112. The local
+            // copy is complete (notes, custom fields); writing it straight to
+            // session here used to fail the quota and leave the vault "locked".
+            return protectedMemory.setData('secureCache.entries', slimEntries(entries));
+          })
+          .catch(function () {})
+          .then(function () {
+            return settings.getCurrentMasterPasswordCacheKey();
+          })
+          .then(function (key) {
+            if (!key) return;
+            return localMemory.getData(key).then(function (raw) {
+              if (!raw) return;
+              var pw = typeof raw === 'string' ? localMemory.deserialize(raw) : raw;
+              return protectedMemory.setData(key, pw);
+            });
+          })
+          .catch(function () {});
+      }
+
+      function lockTimedVault() {
+        return protectedMemory
           .clearData('secureCache.entries')
           .then(function () {
             lockBadgeOnAllTabs();
           })
           .catch(function () {});
       }
-    });
 
-    settings.getAllForgetTimes().then(function (allTimes) {
-      var now = Date.now();
-      var forgotten = [];
-      for (var key in allTimes) {
-        if (allTimes[key] < now && allTimes[key] > 0) forgotten.push(key);
+      function sweepForgetTimes() {
+        return settings
+          .getAllForgetTimes()
+          .then(function (allTimes) {
+            var now = Date.now();
+            var forgotten = [];
+            for (var key in allTimes) {
+              // A deadline left over from the previous timed setting must not
+              // lock a vault that is now configured to never lock.
+              if (neverLock && key.indexOf('password') >= 0) continue;
+              if (allTimes[key] < now && allTimes[key] > 0) forgotten.push(key);
+            }
+            if (!forgotten.length) return;
+
+            // Claim the expired keys before acting: clearForgetTimes is a
+            // read-modify-write, so a second run in the same tick must not repeat.
+            return settings
+              .clearForgetTimes(forgotten)
+              .catch(function () {})
+              .then(function () {
+                forgotten.forEach(function (key) {
+                  switch (key) {
+                    case 'clearClipboard':
+                      clearClipboard();
+                      pushNotification(i18n.t('Clipboard cleared'), 'clipboard', 5);
+                      break;
+                    default:
+                      if (key.indexOf('password') >= 0) {
+                        forgetPassword().then(function () {
+                          // The user sees the vault lock, not the cached-key expiry
+                          // that caused it. Name the state they must act on.
+                          pushNotification(i18n.t('Keepass Cat is locked'), 'expiration');
+                        });
+                      } else {
+                        console.error("I don't know what to do with key", key);
+                      }
+                  }
+                });
+              });
+          })
+          .catch(function (e) {
+            console.warn('[forgetStuff] failed:', e);
+          });
       }
-      if (!forgotten.length) return;
 
-      // Claim the expired keys before acting: clearForgetTimes is a
-      // read-modify-write, so a second run in the same tick must not repeat.
-      return settings
-        .clearForgetTimes(forgotten)
+      (neverLock ? restoreNeverLock() : lockTimedVault())
+        .then(sweepForgetTimes)
         .catch(function () {})
         .then(function () {
-          forgotten.forEach(function (key) {
-            switch (key) {
-              case 'clearClipboard':
-                clearClipboard();
-                pushNotification(i18n.t('Clipboard cleared'), 'clipboard', 5);
-                break;
-              default:
-                if (key.indexOf('password') >= 0) {
-                  forgetPassword().then(function () {
-                    // The user sees the vault lock, not the cached-key expiry
-                    // that caused it. Name the state they must act on.
-                    pushNotification(i18n.t('Keepass Cat is locked'), 'expiration');
-                  });
-                } else {
-                  console.error("I don't know what to do with key", key);
-                }
-            }
-          });
+          forgetInFlight = false;
         });
-    }).catch(function (e) {
-      console.warn('[forgetStuff] failed:', e);
-    }).then(function () {
-      forgetInFlight = false;
     });
   }
 

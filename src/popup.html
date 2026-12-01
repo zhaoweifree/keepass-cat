@@ -24,6 +24,23 @@
 		 * white until then. This spinner costs no JavaScript and Vue replaces it
 		 * with the real UI on mount.
 		 */
+		/*
+		 * Unlock window mode (Chromium < 109): the page resizes its own window
+		 * to fit the rendered form. Hiding overflow here keeps window-level
+		 * scrollbars from appearing while that measurement is in flight; the
+		 * key-file picker keeps its own bounded list.
+		 */
+		html.unlock-window,
+		html.unlock-window body {
+			width: auto;
+			height: auto;
+			overflow: hidden !important;
+		}
+		html.unlock-window #router-view {
+			width: 100%;
+			min-width: 320px;
+			max-width: 400px;
+		}
 		#boot {
 			display: flex;
 			align-items: center;

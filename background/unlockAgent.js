@@ -139,12 +139,14 @@ import { LocalFileManager } from '$services/localFileManager.js';
         // (the in-page icon, the popup, the save window), and it is what
         // flips the toolbar icon off the padlock.
         var fresh = state.entries;
+        // saveEntries keeps the session copy slim for Chromium 108's 1 MB
+        // quota; the local copy stays complete for the editor and external API.
         return secureCache
-          .save('secureCache.entries', fresh)
+          .saveEntries(fresh)
           .catch(function () {})
           .then(function () {
             if (state.period === -1 || state.period === -2) {
-              return secureCache.save('secureCache.entries', fresh, 'local').catch(function () {});
+              return secureCache.saveEntries(fresh, 'local').catch(function () {});
             }
           })
           .then(function () {
