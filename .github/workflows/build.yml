@@ -14,6 +14,13 @@ on:
         type: boolean
         default: false
 
+# One run per ref at a time: two pushes in quick succession would otherwise
+# interleave builds over the same extension/ folder. A queued run waits instead
+# of cancelling the running one, because the release job may be mid-publish.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -26,9 +33,21 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: '22'
+          cache: npm
 
       - name: Install dependencies
         run: npm install --legacy-peer-deps
+
+      # The version in package.json names every package below, and it must be the
+      # version that scripts/manifest.ts writes into the manifests. Read it once
+      # so the two cannot drift apart inside a single run.
+      - name: Resolve the version
+        id: ver
+        run: |
+          version=$(node -p "require('./package.json').version")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "::notice title=Building v$version::packages will be named keepass-cat-$version-*.zip"
 
       # ── Chrome ──
       - name: Build Chrome (manifest)
@@ -43,6 +62,12 @@ jobs:
       - name: Build Chrome (web)
         run: npx vite build
 
+      # unlockagent.html loads dist/agent/index.global.js. The service worker
+      # cannot parse KDBX, so without this bundle the in-page master-password
+      # unlock is dead — and the package would look fine until someone used it.
+      - name: Build Chrome (agent)
+        run: npx vite build --config vite.config.agent.mts
+
       - name: Chrome — verify build outputs
         run: |
           set -euo pipefail
@@ -51,6 +76,14 @@ jobs:
           test -f extension/dist/options.html
           test -f extension/dist/background/index.mjs
           test -f extension/dist/contentScripts/index.global.js
+          test -s extension/dist/agent/index.global.js
+          # A version bump that misses one of the places it has to touch would
+          # ship a package whose file name disagrees with its own manifest. The
+          # manifest is generated from scripts/manifest.ts, so comparing it with
+          # package.json is the check that catches that.
+          manifest_version=$(node -p "require('./extension/manifest.json').version")
+          test "$manifest_version" = "$VERSION"
+          echo "manifest version $manifest_version matches package.json"
 
       - name: Install e2e dependencies
         run: npm run test:e2e:install
@@ -68,6 +101,29 @@ jobs:
           path: extension
           retention-days: 30
 
+      # The zip is what a person actually downloads: an uploaded folder arrives
+      # as a directory tree that "load unpacked" cannot take as-is, and the
+      # stores reject it. Zipped from inside extension/ so manifest.json lands at
+      # the archive root, which is the layout both stores require; the checks
+      # below are the same ones the release job applies, moved earlier so a bad
+      # layout fails here instead of at upload time.
+      - name: Chrome — package the store zip
+        run: |
+          set -euo pipefail
+          zip_path="$GITHUB_WORKSPACE/keepass-cat-$VERSION-chrome.zip"
+          rm -f "$zip_path"
+          (cd extension && zip -qr "$zip_path" .)
+          python3 - "$zip_path" <<'PY'
+          import sys, zipfile
+          path = sys.argv[1]
+          with zipfile.ZipFile(path) as zf:
+              names = zf.namelist()
+          backslashes = [n for n in names if "\\" in n]
+          assert "manifest.json" in names, f"{path}: manifest.json is not at the zip root"
+          assert not backslashes, f"{path}: backslash entry names {backslashes[:3]}"
+          print(f"{path}: {len(names)} entries, manifest.json at root")
+          PY
+
       # ── Firefox ──
       - name: Firefox — clean build
         run: rm -rf extension/dist extension/manifest.json
@@ -84,6 +140,9 @@ jobs:
       - name: Firefox — build web
         run: TARGET=firefox npx vite build
 
+      - name: Firefox — build agent
+        run: TARGET=firefox npx vite build --config vite.config.agent.mts
+
       - name: Firefox — verify build outputs
         run: |
           set -euo pipefail
@@ -92,12 +151,73 @@ jobs:
           test -f extension/dist/options.html
           test -f extension/dist/background/index.mjs
           test -f extension/dist/contentScripts/index.global.js
+          test -s extension/dist/agent/index.global.js
+          manifest_version=$(node -p "require('./extension/manifest.json').version")
+          test "$manifest_version" = "$VERSION"
+          # A leftover MV3 manifest here would be uploaded to AMO as a broken
+          # add-on: its background is a service worker, which Firefox MV2 cannot
+          # start. Asserting the manifest level catches a skipped TARGET=firefox.
+          test "$(node -p "require('./extension/manifest.json').manifest_version")" = "2"
+          echo "manifest version $manifest_version, manifest_version 2"
+
+      - name: Firefox — package the store zip
+        run: |
+          set -euo pipefail
+          zip_path="$GITHUB_WORKSPACE/keepass-cat-$VERSION-firefox.zip"
+          rm -f "$zip_path"
+          (cd extension && zip -qr "$zip_path" .)
+          python3 - "$zip_path" <<'PY'
+          import sys, zipfile
+          path = sys.argv[1]
+          with zipfile.ZipFile(path) as zf:
+              names = zf.namelist()
+          backslashes = [n for n in names if "\\" in n]
+          assert "manifest.json" in names, f"{path}: manifest.json is not at the zip root"
+          assert not backslashes, f"{path}: backslash entry names {backslashes[:3]}"
+          print(f"{path}: {len(names)} entries, manifest.json at root")
+          PY
 
       - name: Firefox — upload extension
         uses: actions/upload-artifact@v7
         with:
           name: keepass-cat-firefox
           path: extension
+          retention-days: 30
+
+      # Both zips plus their checksums, under a name that carries the version:
+      # downloading this artifact is how a normal commit gets an installable
+      # plugin, without waiting for (or needing) a release.
+      - name: Checksum and upload the versioned packages
+        run: |
+          set -euo pipefail
+          sha256sum keepass-cat-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          {
+            echo "## keepass-cat v$VERSION"
+            echo
+            echo "Commit: \`$GITHUB_SHA\`"
+            echo
+            echo "| Browser | Package | Size |"
+            echo "| --- | --- | --- |"
+            for f in keepass-cat-"$VERSION"-*.zip; do
+              browser=${f#keepass-cat-$VERSION-}
+              browser=${browser%.zip}
+              mb=$(awk -v b="$(stat -c%s "$f")" 'BEGIN { printf "%.1f", b / 1048576 }')
+              echo "| $browser | \`$f\` | $mb MB |"
+            done
+            echo
+            echo "Artifact: \`keepass-cat-$VERSION\` — the two zips and \`SHA256SUMS.txt\`."
+            echo "A GitHub release is created separately, only when \`v$VERSION\` does not exist yet."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the versioned packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: keepass-cat-${{ steps.ver.outputs.version }}
+          path: |
+            keepass-cat-*.zip
+            SHA256SUMS.txt
+          if-no-files-found: error
           retention-days: 30
 
   # ─────────────────────────────────────────────────────────────────────────
