@@ -628,7 +628,10 @@ function Background(protectedMemory, localMemory, settings) {
       return localMemory
         .getData('secureCache.entries')
         .then(function (raw) {
-          var entries = raw ? localMemory.deserialize(raw) : null;
+          // getData() already decrypts and deserializes; running deserialize
+          // again on the array returned undefined, so the locked account list
+          // was always empty. Accept the array, keep the string fallback.
+          var entries = Array.isArray(raw) ? raw : raw ? localMemory.deserialize(raw) : null;
           return { entries: Array.isArray(entries) && entries.length ? entries : null, locked: true };
         })
         .catch(function () {
@@ -1150,7 +1153,27 @@ function Background(protectedMemory, localMemory, settings) {
   // switches it on in the External Access settings.
   startExtBridge({
     extAccess: extAccess,
-    getEntries: unlockedEntries,
+    getEntries: function () {
+      /*
+       * The session mirror is slimmed (1 MB quota before Chromium 112), so
+       * `notes` and custom fields only exist in the local copy. Unlocking is
+       * still decided by the session hit alone: local holds entries precisely
+       * while the vault is LOCKED (it feeds the in-page account list), so
+       * reading it unconditionally would report a locked vault as unlocked.
+       */
+      return unlockedEntries().then(function (sessionEntries) {
+        if (!sessionEntries) return null;
+        return localMemory
+          .getData('secureCache.entries')
+          .then(function (raw) {
+            var full = Array.isArray(raw) ? raw : raw ? localMemory.deserialize(raw) : null;
+            return Array.isArray(full) && full.length ? full : sessionEntries;
+          })
+          .catch(function () {
+            return sessionEntries;
+          });
+      });
+    },
     decrypt: decryptProtectedField,
     version: chrome.runtime.getManifest().version,
   });

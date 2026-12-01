@@ -64,6 +64,10 @@ export default {
   data() {
     return {
       entry: null,
+      // True while the form was seeded from a slimmed session mirror and the
+      // complete entry is still being fetched. Saving before that lands would
+      // write the dropped fields (notes, custom fields) back empty.
+      entryHydrating: false,
       isNew: false,
       editFields: {},
       // Password field starts masked on every open and only reveals when the
@@ -328,6 +332,30 @@ export default {
         this.expires = !!this.entry.expires;
         this.expiresAt = this.entry.expiry ? toDateTimeLocal(this.entry.expiry) : '';
         this.expiryChoice = this.expires ? 'custom' : 'never';
+      }
+      /*
+       * A slimmed mirror entry (see lib/mirrorEntries.js) cannot seed this form:
+       * notes and custom fields were dropped to fit storage.session. Saving the
+       * emptied form would wipe them from the database, so pull the complete
+       * entry first and refuse to save until it lands.
+       */
+      if (this.entry && this.entry.__slim) {
+        this.entryHydrating = true;
+        Promise.resolve()
+          .then(() => this.keepassService.ensureDbLoaded())
+          .then(() => this.keepassService.reparseLocal())
+          .then((full) => {
+            const match = (full || []).filter((e) => e.id == this.entry.id)[0];
+            if (!match) return;
+            this.entry = match;
+            this.editFields.notes = match.notes || '';
+            const all = this.unlockedState.cacheGet('allEntries') || [];
+            const idx = all.findIndex((e) => e.id == match.id);
+            if (idx >= 0) all[idx] = match;
+            this.unlockedState.cacheSet('allEntries', all);
+            this.entryHydrating = false;
+          })
+          .catch(() => {});
       }
     }
     // Load groups keyed by UUID (same-named groups stay distinct), merging in
@@ -896,6 +924,12 @@ export default {
     async save() {
       // A preview with nothing chosen has nothing to commit.
       if (this.viewingHistory && !this.historyRestore) return;
+      // Seeded from a slimmed mirror and the complete entry has not arrived yet:
+      // saving now would write the dropped fields back empty.
+      if (this.entryHydrating) {
+        this.showMessage('error', this.$t('Loading...'), 1200);
+        return;
+      }
       this.saving = true;
       this.showMessage('progress', this.$t('Saving...'));
 
@@ -1021,8 +1055,8 @@ export default {
         let freshEntries = await this.keepassService.reparseLocal();
         this.unlockedState.cacheSet('allEntries', freshEntries);
         if (this.secureCache) {
-          this.secureCache.save('secureCache.entries', freshEntries);
-          this.secureCache.save('secureCache.entries', freshEntries, 'local');
+          this.secureCache.saveEntries(freshEntries);
+          this.secureCache.saveEntries(freshEntries, 'local');
         }
       } catch (e) {
         // Fallback: clear cache so next open re-downloads
@@ -1054,8 +1088,8 @@ export default {
           let freshEntries = await this.keepassService.reparseLocal();
           this.unlockedState.cacheSet('allEntries', freshEntries);
           if (this.secureCache) {
-            this.secureCache.save('secureCache.entries', freshEntries);
-            this.secureCache.save('secureCache.entries', freshEntries, 'local');
+            this.secureCache.saveEntries(freshEntries);
+            this.secureCache.saveEntries(freshEntries, 'local');
           }
         } catch (e) {
           // Fallback: remove from cache
@@ -1064,8 +1098,8 @@ export default {
           if (idx >= 0) allEntries.splice(idx, 1);
           this.unlockedState.cacheSet('allEntries', allEntries);
           if (this.secureCache) {
-            this.secureCache.save('secureCache.entries', allEntries);
-            this.secureCache.save('secureCache.entries', allEntries, 'local');
+            this.secureCache.saveEntries(allEntries);
+            this.secureCache.saveEntries(allEntries, 'local');
           }
         }
         this.$router.goBack();

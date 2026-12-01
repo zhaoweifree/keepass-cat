@@ -1,5 +1,7 @@
 'use strict';
 
+import { slimEntries } from '@/lib/mirrorEntries.js';
+
 /**
  * Storage in background page memory.
  */
@@ -182,6 +184,19 @@ function SecureCacheMemory(protectedMemory) {
       var serializedValue = protectedMemory.serialize(value);
       p.postMessage({ action: 'save', key: key, value: serializedValue, storageType: storageType || 'session' });
     });
+  };
+
+  /*
+   * The entry mirror, written in one place so the two copies cannot drift:
+   *   session — slimmed (the quota there is 1 MB before Chromium 112)
+   *   local   — complete, because the entry editor and the external API's
+   *             get_entry need `notes` and custom fields
+   * `storageType: 'local'` writes the complete list, so existing paired calls
+   * keep working unchanged. See lib/mirrorEntries.js for what is dropped.
+   */
+  exports.saveEntries = function (entries, storageType) {
+    if (storageType === 'local') return exports.save('secureCache.entries', entries, 'local');
+    return exports.save('secureCache.entries', slimEntries(entries));
   };
 
   exports.forgetStuff = function () {

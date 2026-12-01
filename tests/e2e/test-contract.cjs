@@ -336,5 +336,56 @@ check(
   /String\(path\)\.replace\(\/\^\\\/\/, ''\)/.test(read('background/badge.js'))
 );
 
+/*
+ * The entry mirror is written twice: storage.session is capped at 1 MB before
+ * Chromium 112, so it holds a slimmed copy, while storage.local keeps the
+ * complete entries the editor and the external API need.
+ */
+const mirrorLib = read('src/lib/mirrorEntries.js');
+const cacheMemory = read('services/secureCacheMemory.js');
+const mirrorWriters = all([
+  'src/components/Unlock.vue',
+  'src/components/EntryEdit.vue',
+  'src/components/BrowseEntries.vue',
+  'src/components/ManagePasswords.vue',
+  'src/components/SaveCapture.vue',
+  'src/components/SavePrompts.vue',
+]);
+
+check(
+  'the session mirror drops notes and custom fields but keeps the fill data',
+  /export function slimEntry/.test(mirrorLib) &&
+    !/'notes',/.test(mirrorLib) &&
+    /protectedData/.test(mirrorLib) &&
+    /__slim/.test(mirrorLib)
+);
+
+check(
+  'the entry mirror is written through saveEntries: slim to session, complete to local',
+  /exports\.saveEntries = function/.test(cacheMemory) &&
+    /slimEntries\(entries\)/.test(cacheMemory) &&
+    /storageType === 'local'/.test(cacheMemory) &&
+    !/secureCache\.save\('secureCache\.entries'/.test(mirrorWriters)
+);
+
+check(
+  'a slim mirror is swapped for the complete local copy before it is cached',
+  /isSlimMirror/.test(read('src/components/Unlock.vue')) &&
+    /slim mirror → local entries=/.test(read('src/components/Unlock.vue'))
+);
+
+check(
+  'the entry editor never saves a form seeded from a slim mirror',
+  /entryHydrating/.test(read('src/components/EntryEdit.vue')) &&
+    /this\.entry\.__slim/.test(read('src/components/EntryEdit.vue'))
+);
+
+check(
+  'the external API answers from the complete local copy while unlocked',
+  /getEntries: function \(\) \{/.test(backgroundSources) &&
+    /return unlockedEntries\(\)\.then\(function \(sessionEntries\)/.test(backgroundSources) &&
+    /localMemory\s*\.getData\('secureCache\.entries'\)/.test(backgroundSources)
+);
+
 console.log(failures ? failures + ' FAILURES' : 'ALL PASS');
 process.exit(failures ? 1 : 0);

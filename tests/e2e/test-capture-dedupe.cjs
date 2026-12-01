@@ -139,6 +139,25 @@ function check(name, ok, detail) {
     await popup.close();
     check('vault unlocked (entry mirror present)', true);
 
+    /*
+     * storage.session is capped at 1 MB before Chromium 112, so the entry
+     * mirror written there is slimmed while storage.local keeps the complete
+     * entries. The fixture's first entry carries ~6 KB of notes, so the two
+     * copies differ by far more than bookkeeping overhead.
+     */
+    const mirrorBytes = await sw.evaluate(() => {
+      const used = (area, key) =>
+        new Promise((r) => (area === 'local' ? chrome.storage.local : chrome.storage.session).getBytesInUse(key, r));
+      return Promise.all([used('session', 'secureCache.entries'), used('local', 'secureCache.entries')]).then(
+        ([session, local]) => ({ session, local })
+      );
+    });
+    check(
+      'session mirror is present and smaller than the complete local copy',
+      mirrorBytes.session > 0 && mirrorBytes.session < mirrorBytes.local - 2000,
+      JSON.stringify(mirrorBytes)
+    );
+
     async function closeSaveWindows() {
       for (const p of context.pages()) {
         if (p.url().includes('captureSave')) await p.close().catch(() => {});

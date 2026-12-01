@@ -570,8 +570,8 @@ export default {
         let fresh = await this.keepassService.reparseLocal();
         this.unlockedState.cacheSet('allEntries', fresh);
         if (this.$parent?.secureCache) {
-          this.$parent.secureCache.save('secureCache.entries', fresh);
-          this.$parent.secureCache.save('secureCache.entries', fresh, 'local');
+          this.$parent.secureCache.saveEntries(fresh);
+          this.$parent.secureCache.saveEntries(fresh, 'local');
         }
         this.entriesVersion++;
         this.renamingGroup = null;
@@ -615,8 +615,8 @@ export default {
         let fresh = await this.keepassService.reparseLocal();
         this.unlockedState.cacheSet('allEntries', fresh);
         if (this.$parent?.secureCache) {
-          this.$parent.secureCache.save('secureCache.entries', fresh);
-          this.$parent.secureCache.save('secureCache.entries', fresh, 'local');
+          this.$parent.secureCache.saveEntries(fresh);
+          this.$parent.secureCache.saveEntries(fresh, 'local');
         }
         this.entriesVersion++;
         // The group just moved into the bin: its row lives in this same screen, so
@@ -660,8 +660,8 @@ export default {
         let fresh = await this.keepassService.reparseLocal();
         this.unlockedState.cacheSet('allEntries', fresh);
         if (this.$parent?.secureCache) {
-          this.$parent.secureCache.save('secureCache.entries', fresh);
-          this.$parent.secureCache.save('secureCache.entries', fresh, 'local');
+          this.$parent.secureCache.saveEntries(fresh);
+          this.$parent.secureCache.saveEntries(fresh, 'local');
         }
         this.entriesVersion++;
         this.showNewGroup = false;
@@ -738,8 +738,8 @@ export default {
         let fresh = await this.keepassService.reparseLocal();
         this.unlockedState.cacheSet('allEntries', fresh);
         if (this.$parent?.secureCache) {
-          this.$parent.secureCache.save('secureCache.entries', fresh);
-          this.$parent.secureCache.save('secureCache.entries', fresh, 'local');
+          this.$parent.secureCache.saveEntries(fresh);
+          this.$parent.secureCache.saveEntries(fresh, 'local');
         }
         this.entriesVersion++;
         // The bin changed, so its rows are stale. A deleted group the user opened

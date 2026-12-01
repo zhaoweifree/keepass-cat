@@ -203,8 +203,8 @@ export default {
           // the in-page fill icon and the locked account list used to lose the
           // entries after every batch operation until the next unlock rewrote
           // them.
-          this.secureCache.save('secureCache.entries', fresh);
-          this.secureCache.save('secureCache.entries', fresh, 'local');
+          this.secureCache.saveEntries(fresh);
+          this.secureCache.saveEntries(fresh, 'local');
         } else {
           this.secureCache.clear('secureCache.entries');
           this.secureCache.clear('secureCache.entries', 'local');

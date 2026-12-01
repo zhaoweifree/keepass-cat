@@ -1,5 +1,6 @@
 <script>
 import { setIgnoreExpired } from '@/lib/matchLevel.js';
+import { isSlimMirror } from '@/lib/mirrorEntries.js';
 import { setBadgeText, setBadgeBackgroundColor } from '@/lib/browser.js';
 import { AUTOFILL_REFRESH_THROTTLE_MS } from '@/lib/constants.js';
 import * as resumeState from '@/lib/resumeState.js';
@@ -274,6 +275,23 @@ export default defineComponent({
             new Promise((resolve) => setTimeout(() => resolve(undefined), 700)),
           ]);
           perfLog('cache-read', 'session entries=' + ((entries && entries.length) || 0));
+          /*
+           * The session copy is slimmed (its quota is 1 MB before Chromium 112)
+           * and therefore carries no notes or custom fields. Everything below
+           * this point — allEntries, and the entry editor that fills its form
+           * from allEntries — needs the complete entry, so swap in the local
+           * copy the moment the mirror turns out to be slim. Without this the
+           * first save from the editor would write the emptied fields back.
+           */
+          if (isSlimMirror(entries)) {
+            try {
+              const full = await this.secureCache.get('secureCache.entries', 'local');
+              entries = Array.isArray(full) && full.length ? full : null;
+            } catch (e) {
+              entries = null;
+            }
+            perfLog('cache-read', 'slim mirror → local entries=' + ((entries && entries.length) || 0));
+          }
           if (!entries || !entries.length) {
             // Session empty — try the local copy for instant display.
             try {
@@ -749,8 +767,8 @@ export default defineComponent({
       // still offer *accounts* while locked (passwords stay locked), and it
       // backs the never-lock restore across restarts.
       if (!fromCache) {
-        this.secureCache.save('secureCache.entries', entries);
-        this.secureCache.save('secureCache.entries', entries, 'local');
+        this.secureCache.saveEntries(entries);
+        this.secureCache.saveEntries(entries, 'local');
       }
       this.busy = false;
       this.isUnlocked = true;
@@ -835,13 +853,13 @@ export default defineComponent({
               // The cache is a plain object, so the list would not repaint on its own;
               // bumping the key remounts it (WebDAV had the same stale-list bug).
               self.listVersion += 1;
-              self.secureCache.save('secureCache.entries', fresh);
+              self.secureCache.saveEntries(fresh);
               self.settings.getSetDefaultRememberPeriod().then(function (period) {
                 // -1 is the current "never lock", -2 the legacy value it replaced.
                 // The local mirror must follow every refresh in that mode, or a
                 // browser restart restores an older copy of the vault.
                 if (period === -1 || period === -2) {
-                  self.secureCache.save('secureCache.entries', fresh, 'local');
+                  self.secureCache.saveEntries(fresh, 'local');
                 }
               });
             }
@@ -1003,10 +1021,10 @@ export default defineComponent({
         if (!priority.length) priority = fresh.filter((e) => e.matchRank === 50);
         if (!priority.length) priority = fresh.filter((e) => e.matchRank === 25);
         this.unlockedState.cacheSet('priorityEntries', priority);
-        this.secureCache.save('secureCache.entries', fresh);
+        this.secureCache.saveEntries(fresh);
         this.settings.getSetDefaultRememberPeriod().then((period) => {
           // See silentRefresh(): -1 is "never lock" today, -2 is the legacy value.
-          if (period === -1 || period === -2) this.secureCache.save('secureCache.entries', fresh, 'local');
+          if (period === -1 || period === -2) this.secureCache.saveEntries(fresh, 'local');
         });
         chrome.storage.local.set({ lastSync: Date.now() });
         this.showResults(fresh);

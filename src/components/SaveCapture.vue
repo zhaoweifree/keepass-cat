@@ -311,8 +311,8 @@ export default {
           const fresh = await this.keepassService.reparseLocal();
           if (this.unlockedState) this.unlockedState.cacheSet('allEntries', fresh);
           if (this.secureCache) {
-            this.secureCache.save('secureCache.entries', fresh);
-            this.secureCache.save('secureCache.entries', fresh, 'local');
+            this.secureCache.saveEntries(fresh);
+            this.secureCache.saveEntries(fresh, 'local');
           }
         } catch (e) {}
         this.removeFromQueue();
