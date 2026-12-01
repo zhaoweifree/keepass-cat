@@ -82,6 +82,21 @@ async function waitForNewSaveWindow(context, known, timeoutMs) {
   return null;
 }
 
+/*
+ * The popup reads the pending capture out of extension storage after it opens,
+ * so its body can be empty on the first paint. On a fast local machine that
+ * round-trip often finishes before the test reads it; on a CI runner it does
+ * not. Both login shapes must poll for the account before asserting on it.
+ */
+async function promptText(win, needle) {
+  let text = '';
+  for (let i = 0; i < 20 && !text.includes(needle); i++) {
+    text = ((await win.textContent('body').catch(() => '')) || '').replace(/\s+/g, ' ');
+    if (!text.includes(needle)) await new Promise((r) => setTimeout(r, 250));
+  }
+  return text;
+}
+
 (async () => {
   await new Promise((r) => server.listen(PORT, '127.0.0.1', r));
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'kc-sameurl-'));
@@ -114,13 +129,7 @@ async function waitForNewSaveWindow(context, known, timeoutMs) {
     const win = await waitForNewSaveWindow(context, seen, 10000);
     check('same-URL POST login opens the save prompt', !!win, win ? win.url() : 'no window');
     if (win) {
-      // The popup renders after its own storage round-trip; poll instead of
-      // reading an empty body on the first paint.
-      let text = '';
-      for (let i = 0; i < 20 && !text.includes(USER_SAME); i++) {
-        text = ((await win.textContent('body').catch(() => '')) || '').replace(/\s+/g, ' ');
-        if (!text.includes(USER_SAME)) await new Promise((r) => setTimeout(r, 250));
-      }
+      const text = await promptText(win, USER_SAME);
       check('prompt carries the captured account', text.includes(USER_SAME), text.slice(0, 160));
       check('main page stayed at the login url', page.url() === `http://127.0.0.1:${PORT}/login`, page.url());
     }
@@ -136,7 +145,7 @@ async function waitForNewSaveWindow(context, known, timeoutMs) {
     const win2 = await waitForNewSaveWindow(context, seen2, 10000);
     check('in-place AJAX login opens the save prompt', !!win2, win2 ? win2.url() : 'no window');
     if (win2) {
-      const text = ((await win2.textContent('body').catch(() => '')) || '').replace(/\s+/g, ' ');
+      const text = await promptText(win2, USER_SPA);
       check('spa prompt carries the captured account', text.includes(USER_SPA), text.slice(0, 160));
     }
   } finally {
