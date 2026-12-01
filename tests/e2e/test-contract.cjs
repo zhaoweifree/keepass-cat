@@ -322,5 +322,19 @@ check(
     /cand\.fromTop/.test(queue)
 );
 
+check(
+  'the in-page unlock degrades to a popup window where offscreen is missing',
+  /function offscreenSupported/.test(backgroundSources) &&
+    /function openUnlockWindow/.test(backgroundSources) &&
+    /chrome\.windows\.create\(/.test(backgroundSources) &&
+    /if \(!offscreenSupported\(\)\) \{/.test(backgroundSources) &&
+    /openUnlockWindow\(\)/.test(backgroundSources)
+);
+
+check(
+  'the normal toolbar icon path is relative to the extension root',
+  /String\(path\)\.replace\(\/\^\\\/\/, ''\)/.test(read('background/badge.js'))
+);
+
 console.log(failures ? failures + ' FAILURES' : 'ALL PASS');
 process.exit(failures ? 1 : 0);

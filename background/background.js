@@ -73,7 +73,15 @@ function Background(protectedMemory, localMemory, settings) {
         case 'save':
           var saved = (msg.storageType === 'local' ? localMemory : protectedMemory).setData(msg.key, msg.value);
           if (msg.key === 'secureCache.entries' && msg.storageType !== 'local') {
-            Promise.resolve(saved).then(function () { badge.update(); }).catch(function () {});
+            // Chromium before 112 gives storage.session a 1 MB quota; a mirror
+            // that exceeds it fails here, and everything that reads it (toolbar
+            // icon, silent unlock) then reports "locked" while the popup works.
+            Promise.resolve(saved)
+              .then(function () { badge.update(); })
+              .catch(function (err) {
+                console.warn('[mirror] session write failed:', err && err.message);
+                badge.update();
+              });
           }
           break;
         case 'get':
@@ -533,12 +541,23 @@ function Background(protectedMemory, localMemory, settings) {
         .catch(function (err) {
           var reason = String((err && err.message) || err);
           if (/offscreen-unsupported/i.test(reason)) {
-            // No offscreen documents here (Firefox): fall back to the old flow
-            // — the extension popup opens on the unlock screen and finishes
-            // the deferred fill once the master password is typed there.
-            try {
-              openPopup();
-            } catch (e) {}
+            /*
+             * No offscreen documents here (Firefox MV2, Chromium < 109). The
+             * popup window carries the unlock instead: it holds the deferred
+             * fill record, so typing the master password there finishes the
+             * job. action.openPopup() is the modern equivalent but only
+             * exists from Chromium 127, which is why it is the second try.
+             */
+            openUnlockWindow()
+              .catch(function () {
+                try {
+                  openPopup();
+                } catch (e) {}
+              })
+              .then(function () {
+                sendResponse({ ok: false, error: reason });
+              });
+            return;
           }
           sendResponse({ ok: false, error: reason });
         });
@@ -679,6 +698,36 @@ function Background(protectedMemory, localMemory, settings) {
       var userName = decryptProtectedField(entry, 'userName');
 
       if (snapshot.locked) {
+        /*
+         * No offscreen document means the in-page dialog can never finish the
+         * unlock (Chromium < 109, Firefox MV2). Asking for the master password
+         * in the page and then failing is what made this look like a broken
+         * fill on those browsers, so go straight to the popup window: it
+         * unlocks with the same master password and fills from there.
+         */
+        if (!offscreenSupported()) {
+          return protectedMemory
+            .setData('pendingFill', {
+              tabId: tab.id,
+              entryId: entry.id,
+              url: pageUrls[0] || '',
+              at: Date.now(),
+            })
+            .catch(function () {})
+            .then(function () {
+              return performAutofill(tab.id, userName, '', true);
+            })
+            .then(function () {
+              return openUnlockWindow().catch(function () {
+                try {
+                  openPopup();
+                } catch (e) {}
+              });
+            })
+            .then(function () {
+              sendResponse({ ok: true });
+            });
+        }
         /*
          * The session mirror can be gone while the vault is still unlocked
          * (service-worker restart, tab wake-up after a long idle). Before
@@ -1025,10 +1074,47 @@ function Background(protectedMemory, localMemory, settings) {
     });
   }
 
+  // Offscreen documents arrived in Chromium 109 (Firefox MV2 has none either),
+  // so this is a capability test, not a browser test.
+  function offscreenSupported() {
+    return !!(typeof chrome === 'object' && chrome.offscreen && chrome.offscreen.createDocument);
+  }
+
+  /*
+   * Browsers built on Chromium 102-108 have no offscreen document AND no
+   * action.openPopup() (127+), so the old fallback opened nothing: the in-page
+   * dialog closed and the fill disappeared without a trace. The popup page
+   * parses kdbx on its own and finishes the deferred fill (consumePendingFill),
+   * so opening it as a real window works where both of those are missing.
+   */
+  function openUnlockWindow() {
+    if (!chrome.windows || typeof chrome.windows.create !== 'function') {
+      return Promise.reject(new Error('unlock-window-unsupported'));
+    }
+    return new Promise(function (resolve, reject) {
+      chrome.windows.create(
+        {
+          url: chrome.runtime.getURL('dist/popup.html'),
+          type: 'popup',
+          width: 430,
+          height: 660,
+        },
+        function (win) {
+          var err = chrome.runtime.lastError;
+          if (err || !win) {
+            reject(new Error((err && err.message) || 'unlock-window-failed'));
+            return;
+          }
+          resolve(win);
+        }
+      );
+    });
+  }
+
   function ensureUnlockAgent() {
-    if (typeof chrome !== 'object' || !chrome.offscreen || !chrome.offscreen.createDocument) {
-      // Firefox (MV2) has no offscreen documents: the in-page dialog falls back
-      // to opening the extension popup for the unlock.
+    if (!offscreenSupported()) {
+      // Firefox (MV2) and Chromium before 109: the in-page dialog falls back to
+      // opening the extension UI for the unlock.
       return Promise.reject(new Error('offscreen-unsupported'));
     }
     if (unlockAgentCreated) return Promise.resolve();

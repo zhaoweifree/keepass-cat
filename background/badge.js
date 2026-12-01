@@ -20,7 +20,16 @@ export function createBadge(deps) {
   function defaultIconPath() {
     var manifest = chrome.runtime.getManifest();
     var action = manifest.action || manifest.browser_action || {};
-    return action.default_icon || 'assets/38x38.png';
+    var path = action.default_icon || 'assets/38x38.png';
+    // `default_icon` may be a size map, and it is written with a leading slash
+    // in our manifest. action.setIcon() wants a path relative to the extension
+    // root on every Chromium version we support; the leading slash is accepted
+    // by newer ones and rejected by older ones, which left the padlock image
+    // in place after an unlock.
+    if (path && typeof path === 'object') {
+      path = path['48'] || path['128'] || path['16'] || 'assets/38x38.png';
+    }
+    return String(path).replace(/^\//, '');
   }
 
   function makeCanvas(width, height) {
@@ -119,7 +128,17 @@ export function createBadge(deps) {
   }
 
   function applyNormalIconGlobal() {
-    setIcon({ path: defaultIconPath() });
+    var path = defaultIconPath();
+    try {
+      var res = setIcon({ path: path });
+      if (res && typeof res.catch === 'function') {
+        res.catch(function (err) {
+          console.warn('[badge] setIcon(' + path + ') failed:', err && err.message);
+        });
+      }
+    } catch (e) {
+      console.warn('[badge] setIcon(' + path + ') threw:', e && e.message);
+    }
   }
 
   var update = function () {
