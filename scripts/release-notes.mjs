@@ -35,13 +35,14 @@ try {
 let range = process.argv[2];
 if (!range) {
   if (!prev) {
-    console.error(
-      "No previous 'v*' tag is reachable from HEAD, so the changelog range is unknown.\n" +
-        'Refusing to fall back to the entire history. Either create/push a version tag,\n' +
-        'or pass an explicit range:\n' +
-        '  node scripts/release-notes.mjs <range>',
-    );
-    process.exit(1);
+    // First automated release: there is no v* tag to bound the changelog.
+    // Dumping the whole (forked) history would produce a huge, irrelevant body,
+    // so emit a short one instead and let the *next* release derive its notes
+    // from v<version>..HEAD. Failing here would deadlock the very first release.
+    const firstBody = `# ${tag}\n\nFirst automated release.\n\nNo previous 'v*' tag exists, so there is no commit range to summarize. Later releases will list commits since ${tag}.\n`;
+    writeFileSync('RELEASE_BODY.md', firstBody);
+    process.stdout.write(firstBody);
+    process.exit(0);
   }
   range = `${prev}..HEAD`;
 }
