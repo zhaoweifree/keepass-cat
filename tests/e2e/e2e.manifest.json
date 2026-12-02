@@ -3,6 +3,7 @@
     "ci": [
       "test-contract.cjs",
       "test-capture-smoke.cjs",
+      "test-capture-popup.cjs",
       "test-capture-sameurl.cjs",
       "test-capture-dedupe.cjs",
       "test-capture-twostep.cjs",
@@ -13,6 +14,7 @@
     "full": [
       "test-contract.cjs",
       "test-capture-smoke.cjs",
+      "test-capture-popup.cjs",
       "test-capture-sameurl.cjs",
       "test-capture-dedupe.cjs",
       "test-capture-twostep.cjs",

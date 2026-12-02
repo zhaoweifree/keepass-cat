@@ -60,6 +60,9 @@ export function initCapture() {
   // Best effort for a full navigation: the background's webNavigation
   // listener is the authoritative confirmation when this frame is destroyed.
   window.addEventListener('pagehide', onPageHide, true);
+  // Chromium does not reliably fire pagehide/unload for window.close() on a
+  // script-opened popup. beforeunload does, so use it as the popup-close hint.
+  window.addEventListener('beforeunload', onBeforeUnload, true);
   announcePageReady();
 }
 
@@ -106,7 +109,17 @@ function onPageHide() {
   // A federated login popup closes itself and redirects its OPENER tab. There
   // is no navigation in this tab to confirm, so name the event for the
   // background: it watches openerTabId instead of this tab's URL.
-  finish(hasOpener() ? 'popup-close' : 'navigation', shortUrl(location.href));
+  finish(pending.popup ? 'popup-close' : 'navigation', shortUrl(location.href));
+}
+
+/*
+ * `window.close()` on a script-opened popup fires beforeunload, but Chromium
+ * may skip pagehide/unload entirely. Only speak for a popup here: an ordinary
+ * tab's beforeunload is not a successful login.
+ */
+function onBeforeUnload() {
+  if (!pending || !pending.popup) return;
+  finish('popup-close', shortUrl(location.href));
 }
 
 function onFormSubmit(event) {
@@ -463,7 +476,9 @@ function finish(reason, url) {
     m: 'captureSuccess',
     reason: reason,
     url: url || shortUrl(location.href),
-    popup: hasOpener(),
+    // The opener may already be null by the time an unload event fires. Use
+    // the identity recorded when the credentials were actually submitted.
+    popup: item.popup === true,
   });
   void item;
 }
@@ -516,7 +531,7 @@ function armCandidate() {
   lastSentUser = creds.u;
   lastSentPassword = creds.p;
 
-  pending = { creds: creds, url: shortUrl(location.href), at: now };
+  pending = { creds: creds, url: shortUrl(location.href), at: now, popup: hasOpener() };
   // Only hands the background an encrypted PENDING candidate. No save window
   // opens until a success signal arrives. `top` tells the background whether
   // this document speaks for the tab (see the page-ready rule there).

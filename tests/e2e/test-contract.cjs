@@ -159,8 +159,8 @@ check(
 check(
   'a closing login popup is confirmed by its opener tab redirect',
   /function hasOpener\(\)/.test(capture) &&
-    /finish\(hasOpener\(\) \? 'popup-close' : 'navigation'/.test(capture) &&
-    /popup: hasOpener\(\)/.test(capture) &&
+    /finish\(pending\.popup \? 'popup-close' : 'navigation'/.test(capture) &&
+    /popup: item\.popup === true/.test(capture) &&
     /CAPTURE_POPUP_OPENER_TTL_MS/.test(read('src/lib/constants.js')) &&
     /chrome\.tabs\.onUpdated\.addListener/.test(queue) &&
     /reason === 'popup-close'/.test(queue) &&
@@ -173,6 +173,20 @@ check(
     /armPopupWatch\(cand\)/.test(queue) &&
     /clearPopupWatch\(tabId\)/.test(queue) &&
     /openerTabId: typeof tab\.openerTabId === 'number'/.test(queue)
+);
+/*
+ * Chromium may skip pagehide/unload for window.close() on a script-opened
+ * popup. beforeunload still fires, and arming the opener watch at submit time
+ * means the save prompt does not depend on any unload event at all.
+ */
+check(
+  'popup close detection does not depend on pagehide firing',
+  /addEventListener\('beforeunload', onBeforeUnload, true\)/.test(capture) &&
+    /function onBeforeUnload\(\)/.test(capture) &&
+    /pending = \{ creds: creds, url: shortUrl\(location\.href\), at: now, popup: hasOpener\(\) \}/.test(
+      capture
+    ) &&
+    /if \(candidate\.popup\) armPopupWatch\(candidate\)/.test(queue)
 );
 
 // The in-page unlock agent is a separate classic-script bundle. Missing it was

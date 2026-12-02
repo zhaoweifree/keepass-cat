@@ -294,9 +294,20 @@ export function createCaptureQueue(deps) {
                 at: Date.now(),
               };
               console.log('[capture] submit stored for ' + url);
-              return protectedMemory.setData(CAPTURE_CANDIDATE_KEY, candidate).catch(function (e) {
-                console.warn('[capture] candidate write failed:', e);
-              });
+              return protectedMemory
+                .setData(CAPTURE_CANDIDATE_KEY, candidate)
+                .catch(function (e) {
+                  console.warn('[capture] candidate write failed:', e);
+                })
+                .then(function () {
+                  /*
+                   * A script-opened popup may close without firing pagehide or
+                   * unload at all. Start watching the opener as soon as the
+                   * credentials are stored so the close signal is a hint, not
+                   * the only way to detect a successful popup login.
+                   */
+                  if (candidate.popup) armPopupWatch(candidate);
+                });
             });
           }
         );
