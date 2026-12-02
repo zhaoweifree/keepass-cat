@@ -83,6 +83,19 @@ function shortUrl(url) {
   return String(url || '').split(/[?#]/)[0];
 }
 
+/*
+ * `window.opener` is a cross-origin WindowProxy, but reading the property and
+ * testing it against null is allowed. That is all the background needs to
+ * know this tab was opened by another page (the classic OAuth popup shape).
+ */
+function hasOpener() {
+  try {
+    return !!window.opener;
+  } catch (e) {
+    return false;
+  }
+}
+
 function onPageHide() {
   if (!pending) return;
   // Only the top document speaks for the tab. A login WIDGET that reloads
@@ -90,7 +103,10 @@ function onPageHide() {
   // was being read as a successful login; the tab-level navigation is what
   // confirms a login, and the background sees it on its own.
   if (window.top !== window) return;
-  finish('navigation', shortUrl(location.href));
+  // A federated login popup closes itself and redirects its OPENER tab. There
+  // is no navigation in this tab to confirm, so name the event for the
+  // background: it watches openerTabId instead of this tab's URL.
+  finish(hasOpener() ? 'popup-close' : 'navigation', shortUrl(location.href));
 }
 
 function onFormSubmit(event) {
@@ -443,7 +459,12 @@ function finish(reason, url) {
   var item = pending;
   pending = null;
   stopWatcher();
-  send({ m: 'captureSuccess', reason: reason, url: url || shortUrl(location.href) });
+  send({
+    m: 'captureSuccess',
+    reason: reason,
+    url: url || shortUrl(location.href),
+    popup: hasOpener(),
+  });
   void item;
 }
 
@@ -505,6 +526,7 @@ function armCandidate() {
     p: creds.p,
     formUrl: pending.url,
     top: window.top === window,
+    popup: hasOpener(),
   });
   watchForSuccess();
 }

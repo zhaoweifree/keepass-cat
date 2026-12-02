@@ -150,6 +150,30 @@ check(
   backgroundSources.includes('webNavigation.onCommitted') &&
     /function site\(host\)/.test(queue)
 );
+/*
+ * A federated login popup closes itself and redirects its opener tab. The
+ * popup has no navigation of its own, so the old rule saw a refresh and never
+ * prompted. The content script now names the close; the background watches
+ * openerTabId for the real success signal.
+ */
+check(
+  'a closing login popup is confirmed by its opener tab redirect',
+  /function hasOpener\(\)/.test(capture) &&
+    /finish\(hasOpener\(\) \? 'popup-close' : 'navigation'/.test(capture) &&
+    /popup: hasOpener\(\)/.test(capture) &&
+    /CAPTURE_POPUP_OPENER_TTL_MS/.test(read('src/lib/constants.js')) &&
+    /chrome\.tabs\.onUpdated\.addListener/.test(queue) &&
+    /reason === 'popup-close'/.test(queue) &&
+    /reason === 'popup-opener'/.test(queue) &&
+    /confirmLogin\(successTab\.id, message\.url, message\.reason, message\)/.test(backgroundSources)
+);
+check(
+  'the popup candidate survives its own close window',
+  /cand\.popup === true && typeof cand\.openerTabId === 'number'/.test(queue) &&
+    /armPopupWatch\(cand\)/.test(queue) &&
+    /clearPopupWatch\(tabId\)/.test(queue) &&
+    /openerTabId: typeof tab\.openerTabId === 'number'/.test(queue)
+);
 
 // The in-page unlock agent is a separate classic-script bundle. Missing it was
 // the reason a correct master password was reported as "Wrong master password".
@@ -304,7 +328,7 @@ check(
 );
 check(
   'a federated redirect confirms the login, a same-site auth step does not',
-  /reason === 'navigation' && cand\.fromTop/.test(queue) &&
+  /reason === 'navigation' \|\| reason === 'popup-opener'\) && cand\.fromTop/.test(queue) &&
     /authStepPath\(url\)/.test(queue) &&
     /function authStepPath/.test(queue) &&
     /page-ready at another url, ignored/.test(queue) &&

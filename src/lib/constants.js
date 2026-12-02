@@ -21,6 +21,8 @@ export const CAPTURE_CANDIDATE_TTL_MS = 5 * MINUTE_MS;
 export const CAPTURE_QUEUE_TTL_MS = 30 * MINUTE_MS;
 /* a fresh page may only confirm a submit this recent (login redirect window) */
 export const CAPTURE_PAGE_READY_TTL_MS = 90 * SECOND_MS;
+/* a closing login popup has this long to redirect its opener tab */
+export const CAPTURE_POPUP_OPENER_TTL_MS = 5 * SECOND_MS;
 /*
  * Two-step logins (Google, Microsoft) submit the account name on one page and
  * the password on the next. The account is remembered this long so the password

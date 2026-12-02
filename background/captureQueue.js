@@ -10,6 +10,7 @@
 import {
   CAPTURE_CANDIDATE_TTL_MS,
   CAPTURE_PAGE_READY_TTL_MS,
+  CAPTURE_POPUP_OPENER_TTL_MS,
   CAPTURE_QUEUE_TTL_MS,
   CAPTURE_USERNAME_TTL_MS,
 } from '@/lib/constants.js';
@@ -44,6 +45,82 @@ export function createCaptureQueue(deps) {
    * still render them (see promptNow). Cleared when the item is handled.
    */
   var memoryItems = {};
+
+  /*
+   * An OAuth-style login popup submits on an identity-provider URL, closes
+   * itself, and redirects its OPENER tab. No navigation happens in the popup,
+   * so the ordinary confirm rule cannot see success. These watches bridge that
+   * gap with two browser facts extensions do get: `window.opener` in the
+   * content script and `sender.tab.openerTabId` in the background.
+   */
+  var popupWatchers = {};
+  var openerWatchInstalled = false;
+
+  function clearPopupWatch(tabId) {
+    delete popupWatchers[tabId];
+  }
+
+  function installOpenerWatch() {
+    if (openerWatchInstalled) return;
+    if (typeof chrome === 'undefined' || !chrome.tabs || !chrome.tabs.onUpdated) return;
+    openerWatchInstalled = true;
+    chrome.tabs.onUpdated.addListener(function (openerTabId, changeInfo) {
+      if (!changeInfo || !changeInfo.url) return;
+      var now = Date.now();
+      Object.keys(popupWatchers).forEach(function (tabId) {
+        var watch = popupWatchers[tabId];
+        if (!watch || watch.openerTabId !== openerTabId) return;
+        if (now > watch.expiresAt) {
+          clearPopupWatch(tabId);
+          return;
+        }
+        /*
+         * Do not compare against the opener's pre-login URL: a successful OAuth
+         * popup often reloads the SAME app page with a fresh session. A URL
+         * update event on the opener after the popup closed is the signal; the
+         * candidate's own URL guard below still rejects a refresh of the login
+         * page itself.
+         */
+        clearPopupWatch(tabId);
+        console.log('[capture] login popup redirected its opener: ' + openerTabId);
+        confirmLogin(Number(tabId), changeInfo.url, 'popup-opener');
+      });
+    });
+  }
+
+  function armPopupWatch(cand) {
+    if (!cand || cand.popup !== true || typeof cand.openerTabId !== 'number') return;
+    installOpenerWatch();
+    if (!openerWatchInstalled) return;
+    popupWatchers[cand.tabId] = {
+      openerTabId: cand.openerTabId,
+      openerUrl: cand.openerUrl || '',
+      expiresAt: Date.now() + CAPTURE_POPUP_OPENER_TTL_MS,
+    };
+  }
+
+  /* Best effort: an opener tab may already be gone by the time we look. */
+  function readOpenerUrl(openerTabId) {
+    return new Promise(function (resolve) {
+      if (
+        typeof chrome === 'undefined' ||
+        !chrome.tabs ||
+        typeof chrome.tabs.get !== 'function' ||
+        typeof openerTabId !== 'number'
+      ) {
+        resolve('');
+        return;
+      }
+      try {
+        chrome.tabs.get(openerTabId, function (opener) {
+          if (chrome.runtime && chrome.runtime.lastError) void chrome.runtime.lastError;
+          resolve((opener && opener.url) || '');
+        });
+      } catch (e) {
+        resolve('');
+      }
+    });
+  }
 
   /* The stored queue without expired items; expired writes refresh the badge. */
   function fresh() {
@@ -201,20 +278,25 @@ export function createCaptureQueue(deps) {
          */
         return (typedUser ? Promise.resolve(typedUser) : takeIdentifier(tab.id, url)).then(
           function (rememberedUser) {
-            var candidate = {
-              tabId: tab.id,
-              username: String(typedUser || rememberedUser || '').slice(0, 512),
-              password: password.slice(0, 1024),
-              url: url,
-              // Whether the submitting document WAS the tab's document. A fresh
-              // document announcing itself only proves a login when the submit
-              // happened in the top frame; a widget's own reload proves nothing.
-              fromTop: message.top !== false,
-              at: Date.now(),
-            };
-            console.log('[capture] submit stored for ' + url);
-            return protectedMemory.setData(CAPTURE_CANDIDATE_KEY, candidate).catch(function (e) {
-              console.warn('[capture] candidate write failed:', e);
+            return readOpenerUrl(tab.openerTabId).then(function (openerUrl) {
+              var candidate = {
+                tabId: tab.id,
+                username: String(typedUser || rememberedUser || '').slice(0, 512),
+                password: password.slice(0, 1024),
+                url: url,
+                // Whether the submitting document WAS the tab's document. A fresh
+                // document announcing itself only proves a login when the submit
+                // happened in the top frame; a widget's own reload proves nothing.
+                fromTop: message.top !== false,
+                popup: message.popup === true,
+                openerTabId: typeof tab.openerTabId === 'number' ? tab.openerTabId : null,
+                openerUrl: openerUrl,
+                at: Date.now(),
+              };
+              console.log('[capture] submit stored for ' + url);
+              return protectedMemory.setData(CAPTURE_CANDIDATE_KEY, candidate).catch(function (e) {
+                console.warn('[capture] candidate write failed:', e);
+              });
             });
           }
         );
@@ -232,14 +314,26 @@ export function createCaptureQueue(deps) {
    * (a classic POST that renders its result at the SAME url): the content
    * script only sends it from a document with no password field at all.
    */
-  function confirmLogin(tabId, url, reason) {
+  function confirmLogin(tabId, url, reason, message) {
     return protectedMemory
       .getData(CAPTURE_CANDIDATE_KEY)
       .then(function (cand) {
         if (!cand || cand.tabId !== tabId) return;
         if (Date.now() - cand.at > CAPTURE_CANDIDATE_TTL_MS) {
           console.log('[capture] candidate expired, dropped');
+          clearPopupWatch(tabId);
           return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY);
+        }
+        /*
+         * The popup itself never navigates: it closes and redirects its opener.
+         * Do not treat the close as success by itself — a user can close an
+         * unfinished login popup too. Keep the candidate and arm a short-lived
+         * watch; only an opener URL change confirms it.
+         */
+        if (reason === 'popup-close') {
+          if (cand.popup !== true || (message && message.popup === false)) return;
+          armPopupWatch(cand);
+          return;
         }
         // A page-ready hint is only trustworthy while a login redirect would
         // still be in flight; later on, browsing the same site would misfire.
@@ -287,7 +381,8 @@ export function createCaptureQueue(deps) {
            * password can use it, and only when the tab actually changed URL.
            */
           if (!sameSite(cand.url, url)) {
-            var federated = reason === 'navigation' && cand.fromTop;
+            var federated =
+              (reason === 'navigation' || reason === 'popup-opener') && cand.fromTop;
             if (!federated) return;
             cand.federated = true;
             console.log('[capture] cross-site redirect accepted: ' + cand.url + ' -> ' + url);
@@ -299,12 +394,17 @@ export function createCaptureQueue(deps) {
            * password the server has not accepted yet, and an error page at such
            * a URL would offer to save a wrong one. Wait for the real landing.
            */
-          if (!cand.federated && reason === 'navigation' && authStepPath(url)) {
+          if (
+            !cand.federated &&
+            (reason === 'navigation' || reason === 'popup-opener') &&
+            authStepPath(url)
+          ) {
             console.log('[capture] still an auth step, waiting: ' + url);
             return;
           }
         }
         console.log('[capture] confirmed via ' + reason + ' -> ' + (url || '(same url)'));
+        clearPopupWatch(tabId);
         return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY).then(function () {
           return promptNow(tabId, cand);
         });
@@ -353,6 +453,7 @@ export function createCaptureQueue(deps) {
 
   /* A failed login (error message, timeout, closed tab) never reaches the queue. */
   function dropCandidate(tabId) {
+    clearPopupWatch(tabId);
     return protectedMemory
       .getData(CAPTURE_CANDIDATE_KEY)
       .then(function (cand) {
@@ -556,12 +657,20 @@ export function createCaptureQueue(deps) {
       });
   }
 
-  /* A closed tab takes its candidate with it. */
+  /*
+   * A closed tab normally takes its candidate with it. A login popup is the
+   * exception: it closes BEFORE its opener redirects, and that redirect is the
+   * success signal. Keep its candidate (and its armed watch) for the short
+   * opener window; the periodic sweep still expires it.
+   */
   function onTabRemoved(tabId) {
     return protectedMemory
       .getData(CAPTURE_CANDIDATE_KEY)
       .then(function (cand) {
-        if (cand && cand.tabId === tabId) return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY);
+        if (!cand || cand.tabId !== tabId) return;
+        if (cand.popup === true && typeof cand.openerTabId === 'number') return;
+        clearPopupWatch(tabId);
+        return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY);
       })
       .catch(function () {});
   }
@@ -572,6 +681,7 @@ export function createCaptureQueue(deps) {
       .getData(CAPTURE_CANDIDATE_KEY)
       .then(function (cand) {
         if (cand && Date.now() - cand.at > CAPTURE_CANDIDATE_TTL_MS) {
+          clearPopupWatch(cand.tabId);
           return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY);
         }
       })

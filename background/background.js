@@ -337,7 +337,9 @@ function Background(protectedMemory, localMemory, settings) {
     // SPA form gone, or a pagehide on a navigation the background can verify.
     if (message.m == 'captureSuccess') {
       var successTab = sender && sender.tab;
-      if (successTab) captureQueue.confirmLogin(successTab.id, message.url, message.reason);
+      if (successTab) {
+        captureQueue.confirmLogin(successTab.id, message.url, message.reason, message);
+      }
       sendResponse({ ok: true });
       return;
     }
