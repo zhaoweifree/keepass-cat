@@ -17,7 +17,12 @@ import {
   OTP_COPY_DEDUPE_MS,
   PENDING_FILL_TTL_MS,
 } from '@/lib/constants.js';
-import { CAPTURE_QUEUE_KEY, createCaptureQueue } from './captureQueue.js';
+import {
+  CAPTURE_CANDIDATE_KEY,
+  CAPTURE_QUEUE_KEY,
+  CAPTURE_USERNAME_KEY,
+  createCaptureQueue,
+} from './captureQueue.js';
 import { createBadge } from './badge.js';
 import { createForgetStuff } from './forgetStuff.js';
 import { matchLevel } from '@/lib/matchLevel.js';
@@ -26,6 +31,14 @@ import { Otp } from '@/lib/otp.js';
 import { credentialFrameUrls } from '@/lib/pageUrls.js';
 import { ExtAccess } from '$services/extAccess.js';
 import { startExtBridge } from './extBridge.js';
+import { fitMirror, mirrorBudget } from '$services/mirrorBudget.js';
+import {
+  MEMORY_LOG_KEY,
+  MEMORY_STATE_KEY,
+  appendLogEntry,
+} from '$services/memoryLog.js';
+import { createUsageTracker } from '$services/entryUsage.js';
+import { isSlimMirror, slimEntries } from '@/lib/mirrorEntries.js';
 
 function Background(protectedMemory, localMemory, settings) {
   console.log('Background worker registered.');
@@ -51,12 +64,368 @@ function Background(protectedMemory, localMemory, settings) {
      * and handled captures immediately, no matter which page did the write
      * (popup, save window, unlock agent) — with the global icon/badge this is
      * also what keeps the state correct through a page refresh.
+     *
+     * The capture queue lives in `storage.local` (it must survive the 1 MB
+     * session quota of Chromium 108), so both areas are watched.
      */
-    if (area === 'session' && (changes['secureCache.entries'] || changes[CAPTURE_QUEUE_KEY])) {
+    if (
+      (area === 'session' || area === 'local') &&
+      (changes['secureCache.entries'] || changes[CAPTURE_QUEUE_KEY])
+    ) {
+      // The local copy is the fallback every matcher reads; drop the memoized
+      // list so a lock, an edit or a re-unlock is never served stale.
+      if (area === 'local' && changes['secureCache.entries']) fullMirrorCache = null;
+      // The session mirror disappearing means locked (or a failed write already
+      // recorded as such) — keep the settings gauge honest.
+      const mirrorChange = changes['secureCache.entries'];
+      if (area === 'session' && mirrorChange && !mirrorChange.newValue && sessionMirrorMode !== 'failed') {
+        writeMirrorState({ mode: 'empty', at: Date.now(), bytes: 0, quota: sessionQuotaBytes() });
+      }
       badge.update();
     }
   });
   chrome.runtime.onInstalled.addListener(settings.upgrade);
+
+  /*
+   * ---- 内存管理（会话镜像预算 / 淘汰 / 日志） --------------------------
+   *
+   * Chromium 112 之前 storage.session 只有 1 MB。镜像写不进去时旧值还留在键
+   * 里，读到的是过期数据；现在改成：写之前按预算裁，写失败就删键回落到
+   * storage.local 的完整副本，并把每次决策记到内存管理日志里（设置页可见）。
+   */
+  const usageTracker = createUsageTracker({ storage: chrome.storage.local });
+
+  let memoryLogChain = Promise.resolve();
+
+  /*
+   * 上一次写会话镜像时的模式：
+   *   full     —— 整份镜像都在 session 里，匹配直接用它
+   *   trimmed  —— 只留了装得下的部分，匹配改读 local 的完整副本
+   *   compact  —— 精简模式（条目很多或配额很小）
+   *   failed   —— 写失败、已删键，读 local
+   */
+  let sessionMirrorMode = 'unknown';
+
+  /* local 完整副本的内存缓存：精简/回落时匹配要读它，避免每次更新徽章都解密整库。 */
+  let fullMirrorCache = null;
+
+  // SW 重启后策略从 local 恢复，否则第一屏会拿裁剪过的镜像去匹配。
+  try {
+    chrome.storage.local.get(MEMORY_STATE_KEY, function (items) {
+      const state = items && items[MEMORY_STATE_KEY];
+      if (state && state.mode) sessionMirrorMode = state.mode;
+    });
+  } catch (e) {}
+
+  function sessionQuotaBytes() {
+    try {
+      const session = chrome.storage && chrome.storage.session;
+      return Number(session && session.QUOTA_BYTES) || 0;
+    } catch (e) {
+      return 0;
+    }
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    return (n / 1024 / 1024).toFixed(2) + ' MB';
+  }
+
+  /*
+   * 日志与状态都写 storage.local：不含凭据，设置页直接读，service worker
+   * 回收后仍然在。写入串行化，避免并发读改写丢条目。
+   */
+  function logMemory(level, code, data) {
+    const entry = { at: Date.now(), level: level, code: code, data: data || [] };
+    memoryLogChain = memoryLogChain
+      .then(function () {
+        return new Promise(function (resolve) {
+          chrome.storage.local.get(MEMORY_LOG_KEY, function (items) {
+            void chrome.runtime.lastError;
+            const list = appendLogEntry((items && items[MEMORY_LOG_KEY]) || [], entry);
+            const value = {};
+            value[MEMORY_LOG_KEY] = list;
+            chrome.storage.local.set(value, function () {
+              void chrome.runtime.lastError;
+              resolve();
+            });
+          });
+        });
+      })
+      .catch(function () {});
+    return memoryLogChain;
+  }
+
+  function writeMirrorState(state) {
+    if (state && state.mode) sessionMirrorMode = state.mode;
+    const value = {};
+    value[MEMORY_STATE_KEY] = state;
+    try {
+      chrome.storage.local.set(value);
+    } catch (e) {}
+  }
+
+  function readLocalEntries() {
+    if (fullMirrorCache) return Promise.resolve(fullMirrorCache);
+    return localMemory
+      .getData('secureCache.entries')
+      .then(function (raw) {
+        const entries = typeof raw === 'string' ? localMemory.deserialize(raw) : raw;
+        if (Array.isArray(entries) && entries.length) {
+          fullMirrorCache = entries;
+          return entries;
+        }
+        return null;
+      })
+      .catch(function () {
+        return null;
+      });
+  }
+
+  function readSessionEntries() {
+    return protectedMemory
+      .getData('secureCache.entries')
+      .then(function (raw) {
+        const entries = typeof raw === 'string' ? protectedMemory.deserialize(raw) : raw;
+        return Array.isArray(entries) && entries.length ? entries : null;
+      })
+      .catch(function () {
+        return null;
+      });
+  }
+
+  /*
+   * 是否处于解锁状态。镜像可能因为配额写不进去，所以不能拿“镜像存在”当唯一
+   * 依据：缓存的主密码在（session，或「永不锁定」时的 local）就是解锁。反过来，
+   * local 里的镜像在锁定时也留着（给页面内账号列表用），只看 local 会把锁定
+   * 误判成解锁。
+   */
+  function vaultUnlocked() {
+    return settings
+      .getCurrentMasterPasswordCacheKey()
+      .then(function (key) {
+        if (!key) return false;
+        return protectedMemory.getData(key).then(function (pw) {
+          if (pw !== undefined && pw !== null) return true;
+          return localMemory.getData(key).then(function (localPw) {
+            return localPw !== undefined && localPw !== null;
+          });
+        });
+      })
+      .catch(function () {
+        return false;
+      });
+  }
+
+  /*
+   * 按预算写会话镜像：先瘦身（notes / 自定义字段不参与匹配），再淘汰，最后落盘。
+   * 三条路径共用：端口写入（saveSessionMirror）、缺失重填、「永不锁定」启动恢复。
+   */
+  function writeFittedMirror(entries, options) {
+    const opts = options || {};
+    const slim = isSlimMirror(entries) ? entries : slimEntries(entries);
+    return usageTracker.snapshot().then(function (usage) {
+      const fitted = fitMirror(slim, {
+        budgetBytes: mirrorBudget(sessionQuotaBytes()),
+        usage: usage,
+      });
+      return protectedMemory.setData('secureCache.entries', fitted.entries).then(function () {
+        writeMirrorState({
+          mode: fitted.mode,
+          at: Date.now(),
+          entries: fitted.originalCount,
+          kept: fitted.keptCount,
+          bytes: fitted.bytes,
+          budget: fitted.budgetBytes,
+          quota: sessionQuotaBytes(),
+          recovered: opts.recovered === true,
+        });
+        if (opts.silent === true) {
+          // 调用方自己记日志（需要写完之后才知道的条数）。
+        } else if (fitted.mode !== 'full') {
+          logMemory(
+            fitted.mode === 'compact'
+              ? 'Session mirror is in compact mode: {0} of {1} entries kept ({2} of {3}).'
+              : 'Session mirror trimmed to fit: {0} of {1} entries kept ({2} of {3}).',
+            [
+              String(fitted.keptCount),
+              String(fitted.originalCount),
+              formatBytes(fitted.bytes),
+              formatBytes(fitted.budgetBytes),
+            ]
+          );
+        }
+        badge.update();
+        return fitted;
+      });
+    });
+  }
+
+  /* 会话镜像缺失时，从 local 的完整副本重填一份（按预算裁剪过）。 */
+  let refillInFlight = false;
+  let lastRefillAt = 0;
+
+  function refillSessionMirror(entries) {
+    const now = Date.now();
+    /*
+     * 重填失败会删键，删键又触发一次“镜像缺失” → 重填，没有闸门就是死循环。
+     * 一分钟内只重填一次：配额真的不够时，读 local 一样能工作，只是慢一点。
+     */
+    if (refillInFlight || now - lastRefillAt < 60 * 1000) return Promise.resolve();
+    refillInFlight = true;
+    lastRefillAt = now;
+    return writeFittedMirror(entries, { recovered: true, silent: true })
+      .then(function (fitted) {
+        if (!fitted) return;
+        logMemory('info', 'Session mirror restored from the local copy ({0} of {1} entries).', [
+          String(fitted.keptCount),
+          String(fitted.originalCount),
+        ]);
+      })
+      .catch(function (e) {
+        const reason = (e && e.message) || 'unknown error';
+        console.warn('[mirror] refill failed:', reason);
+        writeMirrorState({
+          mode: 'failed',
+          at: Date.now(),
+          bytes: 0,
+          budget: mirrorBudget(sessionQuotaBytes()),
+          quota: sessionQuotaBytes(),
+          reason: reason,
+          previousMode: 'refill',
+        });
+        logMemory('warn', 'Session mirror could not be rebuilt ({0}); matching reads the local copy.', [reason]);
+      })
+      .then(function () {
+        refillInFlight = false;
+      });
+  }
+
+  /*
+   * 匹配用的条目：会话镜像优先；缺失时（配额失败 / 浏览器重启 / 正在重写）
+   * 回落到 local，但只在真正解锁时回落。
+   *
+   * 镜像被裁剪过时也读 local：会话里少了谁就填不出谁，而 local 一直是完整的。
+   */
+  function readMirrorEntries() {
+    const trimmed = sessionMirrorMode === 'trimmed' || sessionMirrorMode === 'compact';
+    return readSessionEntries().then(function (entries) {
+      if (entries && !trimmed) return entries;
+      if (entries && trimmed) {
+        return readLocalEntries().then(function (full) {
+          return full || entries;
+        });
+      }
+      return vaultUnlocked().then(function (unlocked) {
+        if (!unlocked) return null;
+        return readLocalEntries().then(function (local) {
+          if (!local) return null;
+          refillSessionMirror(local);
+          return local;
+        });
+      });
+    });
+  }
+
+  /*
+   * 会话镜像的唯一写入口。value 是已序列化的 base64（端口上传来的原样数据），
+   * 所以能用它的长度直接判断是否超预算；只有超了才反序列化去裁剪。
+   */
+  function saveSessionMirror(serializedValue) {
+    const quota = sessionQuotaBytes();
+    const budget = mirrorBudget(quota);
+    const storedBytes = typeof serializedValue === 'string' ? serializedValue.length : 0;
+    const jsonBytes = Math.floor((storedBytes * 3) / 4);
+
+    if (storedBytes && jsonBytes <= budget) {
+      return protectedMemory
+        .setData('secureCache.entries', serializedValue === undefined ? [] : serializedValue)
+        .then(function () {
+          writeMirrorState({
+            mode: 'full',
+            at: Date.now(),
+            entries: null,
+            kept: null,
+            bytes: jsonBytes,
+            budget: budget,
+            quota: quota,
+          });
+          badge.update();
+        })
+        .catch(function (err) {
+          onMirrorWriteFailed(err, storedBytes, budget, quota, 'full');
+        });
+    }
+
+    let entries = null;
+    try {
+      entries = protectedMemory.deserialize(serializedValue);
+    } catch (e) {
+      entries = null;
+    }
+    if (!Array.isArray(entries)) {
+      // 解不开就按原样写，交给下面的失败处理。
+      return protectedMemory.setData('secureCache.entries', serializedValue).catch(function (err) {
+        onMirrorWriteFailed(err, storedBytes, budget, quota, 'unknown');
+      });
+    }
+
+    return writeFittedMirror(entries).catch(function (err) {
+      onMirrorWriteFailed(err, storedBytes, budget, quota, 'trimmed');
+    });
+  }
+
+  /*
+   * 写失败（配额被别的东西占满、浏览器限制等）。必须删掉会话里的旧值：留着
+   * 的话读到的是一份“看起来最新其实过期”的镜像，去重会据此静默。
+   */
+  function onMirrorWriteFailed(err, storedBytes, budget, quota, mode) {
+    const reason = (err && err.message) || 'unknown error';
+    console.warn('[mirror] session write failed:', reason);
+    // 先记为 failed 再删键：删键会触发 onChanged，那里会把“键没了”理解成锁定，
+    // 顺序反了就会把失败写成 empty。
+    writeMirrorState({
+      mode: 'failed',
+      at: Date.now(),
+      entries: null,
+      kept: 0,
+      bytes: storedBytes,
+      budget: budget,
+      quota: quota,
+      reason: reason,
+      previousMode: mode,
+    });
+    logMemory('error', 'Session mirror write failed ({0}); cleared the session copy and switched reads to the local mirror.', [
+      reason,
+    ]);
+    return protectedMemory
+      .clearData('secureCache.entries')
+      .catch(function () {})
+      .then(function () {
+        badge.update();
+      });
+  }
+
+
+  /*
+   * 端口上的通用读。捕获记录现在主要存在 storage.local（Chrome 108 的 session
+   * 只有 1 MB），但升级前可能还留在 session，所以这类键两边都查；保存窗口和
+   * 待保存列表不需要知道记录落在哪个域。
+   */
+  function readForPort(msg) {
+    if (msg.storageType === 'local') return localMemory.getData(msg.key);
+    if (
+      captureQueue &&
+      (msg.key === CAPTURE_CANDIDATE_KEY ||
+        msg.key === CAPTURE_QUEUE_KEY ||
+        msg.key === CAPTURE_USERNAME_KEY)
+    ) {
+      return captureQueue.readRecord(msg.key);
+    }
+    return protectedMemory.getData(msg.key);
+  }
 
   //keep saved state for the popup for as long as we are alive (not long):
   chrome.runtime.onConnect.addListener(function (port) {
@@ -67,25 +436,20 @@ function Background(protectedMemory, localMemory, settings) {
         case 'clear':
           var cleared = (msg.storageType === 'local' ? localMemory : protectedMemory).clearData(msg.key);
           if (msg.key === 'secureCache.entries' && msg.storageType !== 'local') {
+            writeMirrorState({ mode: 'empty', at: Date.now(), bytes: 0, quota: sessionQuotaBytes() });
             Promise.resolve(cleared).then(function () { badge.update(); }).catch(function () {});
           }
           break;
         case 'save':
-          var saved = (msg.storageType === 'local' ? localMemory : protectedMemory).setData(msg.key, msg.value);
           if (msg.key === 'secureCache.entries' && msg.storageType !== 'local') {
-            // Chromium before 112 gives storage.session a 1 MB quota; a mirror
-            // that exceeds it fails here, and everything that reads it (toolbar
-            // icon, silent unlock) then reports "locked" while the popup works.
-            Promise.resolve(saved)
-              .then(function () { badge.update(); })
-              .catch(function (err) {
-                console.warn('[mirror] session write failed:', err && err.message);
-                badge.update();
-              });
+            // 会话镜像走预算/淘汰/失败回落，见 saveSessionMirror()。
+            saveSessionMirror(msg.value);
+            break;
           }
+          (msg.storageType === 'local' ? localMemory : protectedMemory).setData(msg.key, msg.value);
           break;
         case 'get':
-          (msg.storageType === 'local' ? localMemory : protectedMemory).getData(msg.key).then(function (value) {
+          readForPort(msg).then(function (value) {
             // Replies carry the request id so concurrent gets can never be
             // handed each other's value; an explicit marker travels for `miss`
             // because postMessage(undefined) arrives as null.
@@ -818,7 +1182,12 @@ function Background(protectedMemory, localMemory, settings) {
   }
 
   if (message.m == 'autofill') {
+      // 用过的条目在镜像淘汰时优先保留（services/mirrorBudget.js）。
+      usageTracker.touch(message.id);
       performAutofill(message.tabId, message.u, message.p);
+    }
+  if (message.m == 'entryUsed') {
+      usageTracker.touch(message.id);
     }
     if (message.m == 'fillTotp') {
       chrome.scripting.executeScript(
@@ -857,6 +1226,11 @@ function Background(protectedMemory, localMemory, settings) {
   // callbacks they receive are available even though they appear later.
   captureQueue = createCaptureQueue({
     protectedMemory: protectedMemory,
+    // 待保存登录改存 storage.local：Chrome 108 的 session 只有 1 MB，写满后
+    // 候选写不进去，登录就再也不会弹保存提示。
+    captureMemory: localMemory,
+    resolveEntries: readMirrorEntries,
+    onMemoryEvent: logMemory,
     settings: settings,
     openPopup: openPopup,
     pushNotification: pushNotification,
@@ -875,6 +1249,9 @@ function Background(protectedMemory, localMemory, settings) {
   forgetStuffApi = createForgetStuff({
     protectedMemory: protectedMemory,
     localMemory: localMemory,
+    // 「永不锁定」启动时要把 local 的完整副本写回 session；走同一个预算入口，
+    // 否则 1 MB 配额下这步会整份失败。
+    saveMirror: writeFittedMirror,
     settings: settings,
     captureQueue: captureQueue,
     lockBadgeOnAllTabs: badge.lockOnAllTabs,
@@ -916,16 +1293,12 @@ function Background(protectedMemory, localMemory, settings) {
   // Entries of the unlocked database, or null while it is locked. Mirrors the
   // shortcut path: the decrypted list lives in protected memory for the life of
   // the service worker and is simply gone once the vault is locked.
+  //
+  // The session copy can be missing for reasons that are NOT a lock (Chromium
+  // 108's 1 MB quota, a browser restart with "never lock"); readMirrorEntries
+  // checks the cached master key before falling back to the local copy.
   function unlockedEntries() {
-    return protectedMemory
-      .getData('secureCache.entries')
-      .then(function (entries) {
-        if (typeof entries === 'string') entries = protectedMemory.deserialize(entries);
-        return Array.isArray(entries) && entries.length ? entries : null;
-      })
-      .catch(function () {
-        return null;
-      });
+    return readMirrorEntries();
   }
 
   // Same cascade as the badge and the shortcut: the highest matching level wins,

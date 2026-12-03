@@ -11,6 +11,11 @@ import { slimEntries } from '@/lib/mirrorEntries.js';
 export function createForgetStuff(deps) {
   var protectedMemory = deps.protectedMemory;
   var localMemory = deps.localMemory;
+  /*
+   * 预算感知的会话镜像写入口（background.js 的 writeFittedMirror）：先瘦身、
+   * 再按配额淘汰。没有它时回落到直接写瘦身副本（旧行为）。
+   */
+  var saveMirror = deps.saveMirror || null;
   var settings = deps.settings;
   var captureQueue = deps.captureQueue;
   var lockBadgeOnAllTabs = deps.lockBadgeOnAllTabs;
@@ -177,6 +182,7 @@ export function createForgetStuff(deps) {
             // storage.session is capped at 1 MB before Chromium 112. The local
             // copy is complete (notes, custom fields); writing it straight to
             // session here used to fail the quota and leave the vault "locked".
+            if (saveMirror) return saveMirror(entries);
             return protectedMemory.setData('secureCache.entries', slimEntries(entries));
           })
           .catch(function () {})

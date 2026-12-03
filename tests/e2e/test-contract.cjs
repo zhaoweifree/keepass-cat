@@ -476,5 +476,50 @@ check(
     /localMemory\s*\.getData\('secureCache\.entries'\)/.test(backgroundSources)
 );
 
+/* ---- 会话配额：捕获记录走 local、镜像按预算裁剪、失败删键 ------------------ */
+check(
+  'capture records are written to local storage, not the 1 MB session quota',
+  /captureMemory/.test(read('background/captureQueue.js')) &&
+    /captureMemory\s*\.setData\(/.test(read('background/captureQueue.js')) &&
+    /readRecord\(CAPTURE_QUEUE_KEY\)/.test(read('background/captureQueue.js')) &&
+    /captureMemory: localMemory/.test(backgroundSources)
+);
+
+check(
+  'a failed mirror write clears the session key instead of leaving stale data',
+  /function onMirrorWriteFailed/.test(backgroundSources) &&
+    /clearData\('secureCache\.entries'\)/.test(backgroundSources)
+);
+
+check(
+  'the session mirror is fitted to a budget before it is written',
+  /function writeFittedMirror/.test(backgroundSources) &&
+    /fitMirror\(/.test(backgroundSources) &&
+    /mirrorBudget\(sessionQuotaBytes\(\)\)/.test(backgroundSources)
+);
+
+check(
+  'matching falls back to the local mirror only while the vault is unlocked',
+  /function vaultUnlocked/.test(backgroundSources) &&
+    /getCurrentMasterPasswordCacheKey\(\)/.test(backgroundSources) &&
+    /function readMirrorEntries/.test(backgroundSources) &&
+    /resolveEntries: readMirrorEntries/.test(backgroundSources) &&
+    /resolveEntries/.test(read('background/captureQueue.js'))
+);
+
+check(
+  'the settings page shows the memory management log',
+  /memory\.log/.test(read('src/components/AdvancedSettings.vue')) &&
+    /Memory management log/.test(read('src/components/AdvancedSettings.vue')) &&
+    /MEMORY_LOG_KEY = 'memory\.log'/.test(read('services/memoryLog.js'))
+);
+
+check(
+  'entry usage is recorded so eviction can keep recently used logins',
+  /entryUsed/.test(backgroundSources) &&
+    /noteUsage/.test(read('services/unlockedState.js')) &&
+    /ENTRY_USAGE_KEY = 'entryUsage'/.test(read('services/entryUsage.js'))
+);
+
 console.log(failures ? failures + ' FAILURES' : 'ALL PASS');
 process.exit(failures ? 1 : 0);

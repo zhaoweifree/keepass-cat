@@ -76,7 +76,7 @@ function check(name, ok, detail) {
     await page.waitForTimeout(1200);
     let premature = context.pages().find((p) => p.url().includes('captureSave')) || null;
     let earlyQueue = await sw.evaluate(
-      () => new Promise((r) => chrome.storage.session.get('capture.queue', r))
+      () => new Promise((r) => chrome.storage.local.get('capture.queue', r))
     );
     check(
       'clicking username / privacy checkbox does not capture',
@@ -96,7 +96,7 @@ function check(name, ok, detail) {
     const openMs = Date.now() - started;
     if (!win) {
       const session = await sw.evaluate(
-        () => new Promise((r) => chrome.storage.session.get('capture.queue', r))
+        () => new Promise((r) => chrome.storage.local.get('capture.queue', r))
       ).catch(() => ({}));
       console.log('[diag] pages=' + context.pages().map((p) => p.url()).join(' | '));
       console.log('[diag] queue=' + typeof session['capture.queue']);
@@ -170,9 +170,9 @@ function check(name, ok, detail) {
     check('badge shows one pending capture', badge === '1', JSON.stringify(badge));
 
     const session = await sw.evaluate(
-      () => new Promise((r) => chrome.storage.session.get('capture.queue', r))
+      () => new Promise((r) => chrome.storage.local.get('capture.queue', r))
     );
-    check('queue stored as encrypted session blob', typeof session['capture.queue'] === 'string');
+    check('queue stored as an encrypted local blob', typeof session['capture.queue'] === 'string');
 
     // Extension pages have chrome.runtime; a normal web page does not.
     try {

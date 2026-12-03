@@ -2,7 +2,9 @@
   "profiles": {
     "ci": [
       "test-contract.cjs",
+      "test-mirror-budget.cjs",
       "test-capture-smoke.cjs",
+      "test-mirror-quota.cjs",
       "test-capture-popup.cjs",
       "test-capture-sameurl.cjs",
       "test-capture-dedupe.cjs",
@@ -13,7 +15,9 @@
     ],
     "full": [
       "test-contract.cjs",
+      "test-mirror-budget.cjs",
       "test-capture-smoke.cjs",
+      "test-mirror-quota.cjs",
       "test-capture-popup.cjs",
       "test-capture-sameurl.cjs",
       "test-capture-dedupe.cjs",

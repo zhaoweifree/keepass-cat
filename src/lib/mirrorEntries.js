@@ -38,6 +38,8 @@ var KEPT_FIELDS = [
   'expiry',
   'is_expired',
   'searchable',
+  // 淘汰顺序用：最近用过的条目优先保留（见 services/mirrorBudget.js）。
+  'lastUsedAt',
 ];
 
 /* `__slim` 是标记，不是 KeePass 字段（KDBX 的字段名不会以双下划线开头）。 */

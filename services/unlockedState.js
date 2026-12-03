@@ -165,6 +165,7 @@ function UnlockedState(keepassReference, settings, notifications) {
   setTimeout(my.clearClipboardState, 60000); //clear backgroundstate after 1 minutes live - we should never be alive that long
 
   my.autofill = function (entry) {
+    noteUsage(entry);
     chrome.runtime.sendMessage({
       m: 'requestPermission',
       perms: {
@@ -268,11 +269,13 @@ function UnlockedState(keepassReference, settings, notifications) {
   }
 
   my.copyPassword = function (entry) {
+    noteUsage(entry);
     copyPart = 'password';
     copyEntry = entry;
     document.execCommand('copy');
   };
   my.copyUsername = function (entry) {
+    noteUsage(entry);
     copyPart = 'userName';
     copyEntry = entry;
     document.execCommand('copy');
@@ -291,8 +294,22 @@ function UnlockedState(keepassReference, settings, notifications) {
   my.copyTotp = function (entry) {
     var url = my.getDecryptedAttribute(entry, 'otp');
     if (!url) return;
+    noteUsage(entry);
     my.copyTotpUrl(url, true);
   };
+
+  /*
+   * Remember which entries are actually used, so the session mirror can drop the
+   * least recently used ones first when it has to shrink (Chromium 108 gives
+   * storage.session only 1 MB). Fire-and-forget: usage is a hint, never a
+   * reason to delay filling or copying.
+   */
+  function noteUsage(entry) {
+    if (!entry || !entry.id) return;
+    try {
+      chrome.runtime.sendMessage({ m: 'entryUsed', id: entry.id });
+    } catch (e) {}
+  }
 
   my.getDecryptedAttribute = function (entry, attributeName) {
     return keepassReference.getFieldValue(entry, attributeName, my.cache.allEntries);

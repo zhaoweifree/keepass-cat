@@ -2,10 +2,14 @@
 /**
  * Login-capture queue extracted from background.js.
  *
- * Three encrypted session records: `captureCandidate` (brief, one submitted
- * pair per tab), `capture.pendingUsername` (the account of a two-step login,
- * waiting for the password step) and `capture.queue` (unhandled logins, the
- * badge count). Message names and storage keys are unchanged.
+ * Three encrypted records: `captureCandidate` (brief, one submitted pair per
+ * tab), `capture.pendingUsername` (the account of a two-step login, waiting for
+ * the password step) and `capture.queue` (unhandled logins, the badge count).
+ * Message names and storage keys are unchanged.
+ *
+ * They live in `storage.local`, not `storage.session`: Chromium before 112 caps
+ * session at 1 MB, and once the entry mirror filled it these writes failed
+ * silently — a login was then never offered for saving at all.
  */
 import {
   CAPTURE_CANDIDATE_TTL_MS,
@@ -33,12 +37,61 @@ function normalizeCaptureUrl(value) {
 
 export function createCaptureQueue(deps) {
   var protectedMemory = deps.protectedMemory;
+  /*
+   * 待保存登录 / 候选 / 两步登录的账号，都改存 storage.local。
+   *
+   * 这三个记录加起来只有几 KB，却是“登录后弹保存提示”的唯一入口。放进
+   * storage.session 时，Chrome 108（配额 1 MB）里镜像一满它们就写不进去，
+   * 登录后什么都不发生。local 没有这个配额，加密方式不变。
+   */
+  var captureMemory = deps.captureMemory || protectedMemory;
+  var resolveEntries = deps.resolveEntries || null;
+  var onMemoryEvent = deps.onMemoryEvent || function () {};
   var settings = deps.settings;
   var openPopup = deps.openPopup;
   var pushNotification = deps.pushNotification;
   var decrypt = deps.decrypt;
   var updateBadge = deps.updateBadge;
   var i18n = deps.i18n;
+
+  /*
+   * Capture records: local first, session as a fallback. Both are read because
+   * an upgrade can leave records behind in the old area, and clearing touches
+   * both so a record can never come back from the other area.
+   */
+  function readRecord(key) {
+    return captureMemory
+      .getData(key)
+      .then(function (value) {
+        if (value !== undefined) return value;
+        return protectedMemory.getData(key).catch(function () {
+          return undefined;
+        });
+      })
+      .catch(function () {
+        return protectedMemory.getData(key).catch(function () {
+          return undefined;
+        });
+      });
+  }
+
+  function writeRecord(key, value) {
+    return captureMemory.setData(key, value).catch(function (e) {
+      console.warn('[capture] local write failed for ' + key + ', using session:', e && e.message);
+      onMemoryEvent('warn', 'Capture record "{0}" fell back to session storage ({1}).', [
+        key,
+        (e && e.message) || 'unknown error',
+      ]);
+      return protectedMemory.setData(key, value);
+    });
+  }
+
+  function clearRecord(key) {
+    return Promise.all([
+      captureMemory.clearData(key).catch(function () {}),
+      protectedMemory.clearData(key).catch(function () {}),
+    ]);
+  }
 
   /*
    * Items whose queue write did not land, keyed by id, so the save window can
@@ -124,15 +177,14 @@ export function createCaptureQueue(deps) {
 
   /* The stored queue without expired items; expired writes refresh the badge. */
   function fresh() {
-    return protectedMemory
-      .getData(CAPTURE_QUEUE_KEY)
+    return readRecord(CAPTURE_QUEUE_KEY)
       .then(function (queue) {
         var list = Array.isArray(queue) ? queue : [];
         var kept = list.filter(function (item) {
           return item && typeof item.at === 'number' && Date.now() - item.at < CAPTURE_QUEUE_TTL_MS;
         });
         if (kept.length !== list.length) {
-          return protectedMemory.setData(CAPTURE_QUEUE_KEY, kept).then(function () {
+          return writeRecord(CAPTURE_QUEUE_KEY, kept).then(function () {
             updateBadge();
             return kept;
           });
@@ -144,8 +196,26 @@ export function createCaptureQueue(deps) {
       });
   }
 
-  /* Decrypted entry mirror used for page matching, or null while locked. */
+  /*
+   * Decrypted entries used for page matching, or null while locked.
+   *
+   * The background resolves them (session mirror, local copy as a fallback while
+   * unlocked), so a mirror lost to the session quota no longer turns into "no
+   * dedupe": that used to prompt for a password the vault already had.
+   */
   function entriesSnapshot() {
+    if (resolveEntries) {
+      return Promise.resolve()
+        .then(function () {
+          return resolveEntries();
+        })
+        .then(function (entries) {
+          return Array.isArray(entries) ? entries : null;
+        })
+        .catch(function () {
+          return null;
+        });
+    }
     return protectedMemory
       .getData('secureCache.entries')
       .then(function (entries) {
@@ -212,7 +282,7 @@ export function createCaptureQueue(deps) {
     if (!where) return Promise.resolve();
     var record = { tabId: tab.id, site: where, username: username, at: Date.now() };
     console.log('[capture] account remembered for the next step: ' + where);
-    return protectedMemory.setData(CAPTURE_USERNAME_KEY, record).catch(function (e) {
+    return writeRecord(CAPTURE_USERNAME_KEY, record).catch(function (e) {
       console.warn('[capture] account write failed:', e);
     });
   }
@@ -220,17 +290,16 @@ export function createCaptureQueue(deps) {
   /* The remembered account for this tab+site. One password step consumes it. */
   function takeIdentifier(tabId, url) {
     var where = siteOfUrl(url);
-    return protectedMemory
-      .getData(CAPTURE_USERNAME_KEY)
+    return readRecord(CAPTURE_USERNAME_KEY)
       .then(function (saved) {
         if (!saved || saved.tabId !== tabId || saved.site !== where) return '';
         if (Date.now() - (saved.at || 0) > CAPTURE_USERNAME_TTL_MS) {
-          return protectedMemory.clearData(CAPTURE_USERNAME_KEY).then(function () {
+          return clearRecord(CAPTURE_USERNAME_KEY).then(function () {
             return '';
           });
         }
         console.log('[capture] password step using remembered account');
-        return protectedMemory.clearData(CAPTURE_USERNAME_KEY).then(function () {
+        return clearRecord(CAPTURE_USERNAME_KEY).then(function () {
           return String(saved.username || '').trim();
         });
       })
@@ -294,8 +363,7 @@ export function createCaptureQueue(deps) {
                 at: Date.now(),
               };
               console.log('[capture] submit stored for ' + url);
-              return protectedMemory
-                .setData(CAPTURE_CANDIDATE_KEY, candidate)
+              return writeRecord(CAPTURE_CANDIDATE_KEY, candidate)
                 .catch(function (e) {
                   console.warn('[capture] candidate write failed:', e);
                 })
@@ -326,14 +394,13 @@ export function createCaptureQueue(deps) {
    * script only sends it from a document with no password field at all.
    */
   function confirmLogin(tabId, url, reason, message) {
-    return protectedMemory
-      .getData(CAPTURE_CANDIDATE_KEY)
+    return readRecord(CAPTURE_CANDIDATE_KEY)
       .then(function (cand) {
         if (!cand || cand.tabId !== tabId) return;
         if (Date.now() - cand.at > CAPTURE_CANDIDATE_TTL_MS) {
           console.log('[capture] candidate expired, dropped');
           clearPopupWatch(tabId);
-          return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY);
+          return clearRecord(CAPTURE_CANDIDATE_KEY);
         }
         /*
          * The popup itself never navigates: it closes and redirects its opener.
@@ -416,7 +483,7 @@ export function createCaptureQueue(deps) {
         }
         console.log('[capture] confirmed via ' + reason + ' -> ' + (url || '(same url)'));
         clearPopupWatch(tabId);
-        return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY).then(function () {
+        return clearRecord(CAPTURE_CANDIDATE_KEY).then(function () {
           return promptNow(tabId, cand);
         });
       })
@@ -465,10 +532,9 @@ export function createCaptureQueue(deps) {
   /* A failed login (error message, timeout, closed tab) never reaches the queue. */
   function dropCandidate(tabId) {
     clearPopupWatch(tabId);
-    return protectedMemory
-      .getData(CAPTURE_CANDIDATE_KEY)
+    return readRecord(CAPTURE_CANDIDATE_KEY)
       .then(function (cand) {
-        if (cand && cand.tabId === tabId) return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY);
+        if (cand && cand.tabId === tabId) return clearRecord(CAPTURE_CANDIDATE_KEY);
       })
       .catch(function () {});
   }
@@ -537,7 +603,7 @@ export function createCaptureQueue(deps) {
           // say. The pair is dropped silently — a login the user already has
           // must not produce a window or a notification.
           console.log('[capture] duplicate, nothing to save (silent)');
-          return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY).then(function () {
+          return clearRecord(CAPTURE_CANDIDATE_KEY).then(function () {
             return 'duplicate';
           });
         }
@@ -582,8 +648,7 @@ export function createCaptureQueue(deps) {
           // storage quota, a storage hiccup) degrades to "prompt still shows,
           // item not listed in the popup" instead of "nothing happens at all".
           memoryItems[item.id] = item;
-          return protectedMemory
-            .setData(CAPTURE_QUEUE_KEY, kept)
+          return writeRecord(CAPTURE_QUEUE_KEY, kept)
             .then(function () {
               updateBadge();
             })
@@ -591,7 +656,7 @@ export function createCaptureQueue(deps) {
               console.warn('[capture] queue write failed, prompt served from memory:', e);
             })
             .then(function () {
-              return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY).catch(function () {});
+              return clearRecord(CAPTURE_CANDIDATE_KEY).catch(function () {});
             })
             .then(function () {
               console.log('[capture] prompting for ' + cand.url);
@@ -626,7 +691,7 @@ export function createCaptureQueue(deps) {
             at: Date.now(),
           };
         });
-        return protectedMemory.setData(CAPTURE_QUEUE_KEY, next);
+        return writeRecord(CAPTURE_QUEUE_KEY, next);
       })
       .then(function () {
         openCapturePopup();
@@ -641,7 +706,7 @@ export function createCaptureQueue(deps) {
         var next = queue.filter(function (item) {
           return item.id !== id;
         });
-        return protectedMemory.setData(CAPTURE_QUEUE_KEY, next).then(function () {
+        return writeRecord(CAPTURE_QUEUE_KEY, next).then(function () {
           updateBadge();
         });
       })
@@ -653,8 +718,7 @@ export function createCaptureQueue(deps) {
     // The window is opened from memory first (see promptNow): check there too
     // so a queue that failed to persist still renders its item.
     if (wantId && memoryItems[wantId]) return Promise.resolve({ item: memoryItems[wantId] });
-    return protectedMemory
-      .getData(CAPTURE_QUEUE_KEY)
+    return readRecord(CAPTURE_QUEUE_KEY)
       .then(function (queue) {
         var list = Array.isArray(queue) ? queue : [];
         var hit =
@@ -675,25 +739,23 @@ export function createCaptureQueue(deps) {
    * opener window; the periodic sweep still expires it.
    */
   function onTabRemoved(tabId) {
-    return protectedMemory
-      .getData(CAPTURE_CANDIDATE_KEY)
+    return readRecord(CAPTURE_CANDIDATE_KEY)
       .then(function (cand) {
         if (!cand || cand.tabId !== tabId) return;
         if (cand.popup === true && typeof cand.openerTabId === 'number') return;
         clearPopupWatch(tabId);
-        return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY);
+        return clearRecord(CAPTURE_CANDIDATE_KEY);
       })
       .catch(function () {});
   }
 
   /* The candidate holds a plaintext password; expire it with the sweep. */
   function forgetCandidate() {
-    return protectedMemory
-      .getData(CAPTURE_CANDIDATE_KEY)
+    return readRecord(CAPTURE_CANDIDATE_KEY)
       .then(function (cand) {
         if (cand && Date.now() - cand.at > CAPTURE_CANDIDATE_TTL_MS) {
           clearPopupWatch(cand.tabId);
-          return protectedMemory.clearData(CAPTURE_CANDIDATE_KEY);
+          return clearRecord(CAPTURE_CANDIDATE_KEY);
         }
       })
       .catch(function () {});
@@ -705,6 +767,8 @@ export function createCaptureQueue(deps) {
     setIdentifier: setIdentifier,
     confirmLogin: confirmLogin,
     dropCandidate: dropCandidate,
+    // 端口读通用记录用（见 background.js 的 readForPort）：local 优先、session 兜底。
+    readRecord: readRecord,
     confirm: confirm,
     cancel: function (message) {
       return drop(message && message.id);
