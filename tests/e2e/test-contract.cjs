@@ -269,7 +269,7 @@ check(
   'an already-saved login is matched by site, not by URL string',
   /export function loginUrlRank/.test(matchLevel) &&
     /loginUrlRank\(cand\.url, e\.url\)/.test(queue) &&
-    /loginUrlRank\(url, kdbxFieldText\(e, 'URL'\)\)/.test(dedupe) &&
+    /loginUrlRank\(url, savedUrl\)/.test(dedupe) &&
     !/normalizeCaptureUrl\(e\.url\) !== targetUrl/.test(queue)
 );
 check(
@@ -519,6 +519,50 @@ check(
   /entryUsed/.test(backgroundSources) &&
     /noteUsage/.test(read('services/unlockedState.js')) &&
     /ENTRY_USAGE_KEY = 'entryUsage'/.test(read('services/entryUsage.js'))
+);
+
+/* ---- 登录作用域：不同系统不互相覆盖 ---------------------------------------- */
+check(
+  'an update requires the same login scope, not merely the same site',
+  /export function loginScopeRank/.test(read('src/lib/matchLevel.js')) &&
+    /loginScopeRank\(cand\.url, e\.url\)/.test(read('background/captureQueue.js')) &&
+    /closestScope/.test(read('background/captureQueue.js'))
+);
+
+check(
+  'the save window applies the same scope rule before updating an entry',
+  /loginScopeRank\(url, savedUrl\)/.test(read('services/kdbx/dedupe.js')) &&
+    /closestScope/.test(read('services/kdbx/dedupe.js'))
+);
+
+check(
+  'a stale update item falls back to saving a new entry',
+  /else if \(this\.isUpdate\) \{/.test(read('src/components/SaveCapture.vue')) &&
+    /this\.entryId = ''/.test(read('src/components/SaveCapture.vue'))
+);
+
+check(
+  'an already-saved password still silences the prompt across the whole site',
+  /loginUrlRank\(cand\.url, e\.url\)/.test(read('background/captureQueue.js')) &&
+    /passwordMatches: true/.test(read('background/captureQueue.js'))
+);
+
+/* ---- 填充候选与标题：多账号靠网址区分 -------------------------------------- */
+check(
+  'the fill list shows each account address when several accounts match',
+  /showUrl: Boolean/.test(read('src/components/EntryRow.vue')) &&
+    /class="entry-url"/.test(read('src/components/EntryRow.vue')) &&
+    /showEntryUrl\(\)/.test(read('src/components/EntryList.vue')) &&
+    /rows\.length > 1/.test(read('src/components/EntryList.vue')) &&
+    /:show-url="showEntryUrl"/.test(read('src/components/EntryList.vue'))
+);
+
+check(
+  'a captured login is titled with its address',
+  /entryTitleFromUrl/.test(read('src/lib/utils.js')) &&
+    /entryTitleFromUrl\(this\.form\.url\)/.test(read('src/components/SaveCapture.vue')) &&
+    /entryTitleFromUrl\(item\.url\)/.test(read('src/components/SavePrompts.vue')) &&
+    !/new URL\(this\.form\.url\)\.hostname/.test(read('src/components/SaveCapture.vue'))
 );
 
 console.log(failures ? failures + ' FAILURES' : 'ALL PASS');

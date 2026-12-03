@@ -18,7 +18,7 @@ import {
   CAPTURE_QUEUE_TTL_MS,
   CAPTURE_USERNAME_TTL_MS,
 } from '@/lib/constants.js';
-import { loginUrlRank } from '@/lib/matchLevel.js';
+import { loginScopeRank, loginUrlRank } from '@/lib/matchLevel.js';
 
 export const CAPTURE_CANDIDATE_KEY = 'captureCandidate';
 export const CAPTURE_QUEUE_KEY = 'capture.queue';
@@ -540,18 +540,28 @@ export function createCaptureQueue(deps) {
   }
 
   /*
-   * The saved entry a just-submitted login belongs to, or null. URLs are
-   * compared by site (see loginUrlRank) rather than as strings: a login saved
-   * for https://www.smzdm.com/ is the same credential as the form at
-   * https://zhiyou.smzdm.com/user/login/, and string equality is what made the
-   * extension offer an already-saved password again. A matching password is
-   * decisive; otherwise the closest URL wins so an update targets the right
-   * entry.
+   * The saved entry a just-submitted login belongs to, or null.
+   *
+   * Two different questions, deliberately answered by two different ranks:
+   *
+   *  - "is this password already in the vault for this site?" uses the loose
+   *    site rank (loginUrlRank): a login saved for https://www.smzdm.com/ is
+   *    the same credential as the form at https://zhiyou.smzdm.com/user/login/,
+   *    and string equality used to offer an already-saved password again.
+   *  - "may this login overwrite that entry?" uses the strict scope rank
+   *    (loginScopeRank). One domain can host unrelated systems behind different
+   *    paths (xc-dp.example.com/mcrp/ and mm.example.com/from) that share the
+   *    username `admin`; matching those by site alone made the second system's
+   *    password overwrite the first system's entry.
+   *
+   * A matching password therefore stays silent across the whole site, while a
+   * changed password only becomes an update inside the same scope — otherwise
+   * it is offered as a new entry.
    */
   function findSavedLogin(entries, cand) {
     var targetUser = String(cand.username || '').trim();
     var closest = null;
-    var closestRank = 0;
+    var closestScope = 0;
     var saved = null;
     var savedRank = 0;
     for (var i = 0; i < entries.length; i++) {
@@ -567,13 +577,14 @@ export function createCaptureQueue(deps) {
         }
         continue;
       }
-      if (rank > closestRank) {
+      var scope = loginScopeRank(cand.url, e.url);
+      if (scope > closestScope) {
         closest = e;
-        closestRank = rank;
+        closestScope = scope;
       }
     }
     if (saved) return { entry: saved, passwordMatches: true };
-    if (closest) return { entry: closest, passwordMatches: false };
+    if (closest) return { entry: closest, passwordMatches: false, scope: closestScope };
     return null;
   }
 

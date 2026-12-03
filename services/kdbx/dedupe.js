@@ -4,7 +4,7 @@
  * normalisation as the capture flow so identical logins compare equal.
  */
 import * as Base64 from 'base64-arraybuffer';
-import { loginUrlRank } from '../../src/lib/matchLevel.js';
+import { loginScopeRank, loginUrlRank } from '../../src/lib/matchLevel.js';
 import { kdbxFieldText } from './fieldMapping.js';
 import { convertArrayToUUID } from './parsing.js';
 
@@ -85,6 +85,11 @@ export function createDedupeMethods(ctx) {
    * already-saved password for saving again. The save window uses this to
    * choose between "already saved", "update the password" and "save as new".
    * Bin entries never match.
+   *
+   * Two ranks, for two questions: an already-stored password silences the
+   * prompt anywhere on the site, but an UPDATE (changed password) requires the
+   * strict scope rank, so two systems that share a domain and the username
+   * `admin` never overwrite each other's entry.
    */
   my.findMatchingEntry = function (url, userName, password) {
     return ctx.ensureDbLoaded().then(function () {
@@ -92,7 +97,7 @@ export function createDedupeMethods(ctx) {
       var wantedPassword = String(password == null ? '' : password);
       if (!String(url == null ? '' : url).trim() && !targetUser) return null;
       var closest = null;
-      var closestRank = 0;
+      var closestScope = 0;
       var saved = null;
       var savedRank = 0;
       function walk(group, path) {
@@ -101,7 +106,8 @@ export function createDedupeMethods(ctx) {
         (group.entries || []).forEach(function (e) {
           if (!e.uuid || e.uuid.empty) return;
           if (ctx.isInRecycleBin(e)) return;
-          var rank = loginUrlRank(url, kdbxFieldText(e, 'URL'));
+          var savedUrl = kdbxFieldText(e, 'URL');
+          var rank = loginUrlRank(url, savedUrl);
           if (!rank) return;
           if (String(kdbxFieldText(e, 'UserName')).trim() !== targetUser) return;
           var found = {
@@ -111,8 +117,7 @@ export function createDedupeMethods(ctx) {
             passwordMatches: kdbxFieldText(e, 'Password') === wantedPassword,
           };
           // A matching password means the login is already saved, whatever
-          // else the site holds. Otherwise keep the closest match so an update
-          // lands on the right entry.
+          // else the site holds.
           if (found.passwordMatches) {
             if (rank > savedRank) {
               saved = found;
@@ -120,9 +125,11 @@ export function createDedupeMethods(ctx) {
             }
             return;
           }
-          if (rank > closestRank) {
+          // Otherwise only an entry in the same login scope may be updated.
+          var scope = loginScopeRank(url, savedUrl);
+          if (scope > closestScope) {
             closest = found;
-            closestRank = rank;
+            closestScope = scope;
           }
         });
         (group.groups || []).forEach(function (sub) {

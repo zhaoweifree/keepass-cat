@@ -2,7 +2,7 @@
 // the only module that needs the Public Suffix List, and utils.js is also pulled
 // into the content script, which must stay small.
 import { getDomain } from 'tldts';
-import { entryIsExpired } from '@/lib/entryExpiry.js';
+import { entryIsExpired } from './entryExpiry.js';
 
 // The registrable domain (eTLD+1) of a hostname, e.g.
 //   webvpn.fjut.edu.cn -> fjut.edu.cn   (edu.cn is a public suffix)
@@ -78,6 +78,76 @@ export function loginUrlRank(a, b) {
     return ap === bp ? 3 : 2;
   }
   if (pb.domain === pa.domain && pb.domain.indexOf('.') > -1 && pb.port === pa.port) return 1;
+  return 0;
+}
+
+// Login-page paths of a site whose form usually lives on a separate host
+// (zhiyou.smzdm.com/user/login/, accounts.google.com/signin). Used only when
+// the two hosts are already on the same registrable domain and one of them is
+// the site's canonical host; see loginScopeRank.
+const LOGIN_PATH_RE =
+  /(^|\/)(login|log-in|logon|signin|sign-in|signon|sign_on|auth|authorize|authenticate|sso|oauth2?|passport|accounts?|session|cas|saml|id)(\/|$|\?)/i;
+
+const isSiteWidePath = (path) => path === '' || path === '/';
+
+// A host that speaks for its whole site: example.com or www.example.com.
+const isCanonicalHost = (host, domain) =>
+  !!domain && (host === domain || host === 'www.' + domain);
+
+/*
+ * Whether a just-submitted login may REPLACE the password of a saved entry.
+ *
+ * `loginUrlRank` answers "same site?" — deliberately loose, because a password
+ * that is already stored for a site must not be offered for saving again. That
+ * looseness is wrong for an update: one domain often hosts several unrelated
+ * systems behind different paths (xc-dp.example.com/mcrp/ and
+ * mm.example.com/from) that share the administrative username `admin`, and
+ * writing the second system's password into the first system's entry destroys
+ * it. Paths are the only signal that separates them, so an update needs path
+ * affinity, or a site-wide entry on a canonical host:
+ *
+ *   3 = same origin, same path (trailing slash ignored)
+ *   2 = same origin with one path a prefix of the other or site-wide ("/");
+ *       or, across hosts of one site, a site-wide entry on the canonical host
+ *       and a login page on the other
+ *   1 = across hosts of one site where both URLs are site-wide
+ *   0 = unrelated — save as a new entry instead of updating
+ */
+export function loginScopeRank(a, b) {
+  var pa = safeParse(String(a == null ? '' : a).trim());
+  var pb = safeParse(String(b == null ? '' : b).trim());
+  if (!pa || !pb) return 0;
+  // The query string is ignored on purpose: a login form at /login?step=2 is
+  // the same scope as the /login the entry was saved from, and treating query
+  // noise as a different system would prompt again on every step.
+  var ap = pa.pathname.replace(/\/+$/, '');
+  var bp = pb.pathname.replace(/\/+$/, '');
+  var aWide = isSiteWidePath(ap);
+  var bWide = isSiteWidePath(bp);
+
+  if (pa.origin === pb.origin) {
+    if (ap === bp) return 3;
+    if (aWide || bWide) return 2;
+    var shorter = ap.length <= bp.length ? ap : bp;
+    var longer = ap.length <= bp.length ? bp : ap;
+    if (shorter && longer.indexOf(shorter) === 0 && longer.charAt(shorter.length) === '/') {
+      return 2;
+    }
+    return 0;
+  }
+
+  if (!pb.domain || pb.domain !== pa.domain || pb.domain.indexOf('.') < 0) return 0;
+  if (pb.port !== pa.port) return 0;
+  if (!isCanonicalHost(pa.hostname, pa.domain) && !isCanonicalHost(pb.hostname, pb.domain)) {
+    return 0;
+  }
+  if (aWide && bWide) return 1;
+  // One side is the site's own page (www.example.com/), the other its login
+  // page: the same account, stored once for the whole site.
+  if (aWide || bWide) {
+    var loginPath = aWide ? bp : ap;
+    return LOGIN_PATH_RE.test(loginPath + '/') ? 2 : 0;
+  }
   return 0;
 }
 

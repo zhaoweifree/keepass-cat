@@ -1,4 +1,6 @@
 <script>
+import { entryTitleFromUrl } from '@/lib/utils.js';
+
 /*
  * The standalone save window. The background opens
  * dist/popup.html?captureSave=<queue id> in a real popup window the moment a
@@ -263,6 +265,17 @@ export default {
           this.entryId = match.id;
           this.updateTitle = match.title || '';
           this.updateGroup = match.groupPath || '';
+        } else if (this.isUpdate) {
+          /*
+           * The queue item was built before the strict scope rule (or by an
+           * older background worker) and claims an update. Nothing in this
+           * database is in the same login scope, so writing here would replace
+           * another system's password — save a new entry instead.
+           */
+          this.isUpdate = false;
+          this.entryId = '';
+          this.updateTitle = '';
+          this.updateGroup = '';
         }
         if (!this.isUpdate) {
           this.groups = this.keepassService.getGroups() || [];
@@ -292,12 +305,9 @@ export default {
           let groupRef = null;
           if (this.groupChoice === '__new__') groupRef = this.groupPathNew.trim();
           else if (this.groupChoice) groupRef = this.groupChoice;
-          let title = '';
-          try {
-            title = new URL(this.form.url).hostname;
-          } catch (e) {
-            title = this.form.url;
-          }
+          // The address is the default title: two systems on one site share a
+          // hostname, so "intranet.example.com" would name both entries the same.
+          const title = entryTitleFromUrl(this.form.url);
           buffer = await this.keepassService.addEntry(groupRef, {
             title: title,
             userName: this.form.username || '',

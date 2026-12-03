@@ -27,6 +27,16 @@ export default {
     };
   },
   computed: {
+    /*
+     * Several accounts offered for one page: the row has to say which address
+     * each one was saved for, otherwise identical titles and usernames (two
+     * systems on one site, `admin` on both) are indistinguishable. A single
+     * match needs no address — it is the page the user is on.
+     */
+    showEntryUrl() {
+      const rows = this.searchTerm.length > 0 ? this.filteredEntries : this.priorityEntries;
+      return Array.isArray(rows) && rows.length > 1;
+    },
     // Nothing in the list matches the term: the same bottom strip the database view
     // shows, from the same shared style.
     searchEmpty() {
@@ -137,6 +147,7 @@ export default {
             :entry="entry"
             :unlocked-state="unlockedState"
             show-group
+            :show-url="showEntryUrl"
           />
         </div>
         <div v-if="filteredEntries && searchTerm.length > 0">
@@ -146,6 +157,7 @@ export default {
             :entry="entry"
             :unlocked-state="unlockedState"
             show-group
+            :show-url="showEntryUrl"
           />
         </div>
       </div>

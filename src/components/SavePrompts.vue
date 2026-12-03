@@ -1,4 +1,6 @@
 <script>
+import { entryTitleFromUrl } from '@/lib/utils.js';
+
 /*
  * The "logins waiting to be saved" list, shown inside the popup.
  *
@@ -182,12 +184,9 @@ export default {
       }
       this.savingId = item.id;
       try {
-        let title = '';
-        try {
-          title = new URL(item.url).hostname;
-        } catch (e) {
-          title = item.url;
-        }
+        // The address is the title: one site can host several systems, and the
+        // hostname alone names all of them the same.
+        const title = entryTitleFromUrl(item.url);
         let buffer;
         /*
          * Decide against the database itself (the mirror may be stale or

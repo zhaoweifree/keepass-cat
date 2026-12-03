@@ -14,6 +14,10 @@ export default {
     // The match list shows which group an entry belongs to; the browse view already
     // groups its rows, so the label would repeat the header above it.
     showGroup: Boolean,
+    // The fill list shows each entry's address when more than one account is
+    // offered: several systems on one site produce rows with the same title and
+    // username, and the address is the only thing that tells them apart.
+    showUrl: Boolean,
     // Appended to the edit route so the editor knows where to go back to.
     editQuery: { type: String, default: '' },
     // Set by a parent that owns a single ticker for many rows (the browse view can
@@ -144,6 +148,7 @@ export default {
       <span class="user" :title="entry.userName || ''">
         {{ entry.userName || $t('(empty)') }}
       </span>
+      <span v-if="showUrl && entry.url" class="entry-url" :title="entry.url">{{ entry.url }}</span>
       <span v-if="isExpired" class="expired-tag">{{ $t('Expired') }}</span>
       <span v-if="showGroup && entry.groupName" class="group-label" :title="entry.groupName">{{
         entry.groupName
@@ -226,6 +231,7 @@ export default {
     }
     .header,
     .user,
+    .entry-url,
     .group-label {
       display: block;
       max-width: 100%;
@@ -246,6 +252,13 @@ export default {
   }
   .user {
     font-size: 12px;
+  }
+  // Address line, only in the fill list when several accounts match. Same muted
+  // weight as the group label so the row keeps its title > username > detail order.
+  .entry-url {
+    font-size: 10px;
+    color: var(--keepass-cat-text-muted);
+    margin-top: 1px;
   }
   .group-label {
     display: block;

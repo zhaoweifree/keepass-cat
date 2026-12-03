@@ -60,4 +60,20 @@ const isFirefox = () => {
   return navigator.userAgent.includes('Firefox');
 };
 
-export { parseUrl, urlencode, guid, isVisible, isFirefox };
+/**
+ * Default title for an entry created from a captured login: the address itself,
+ * without the scheme, the query string, the fragment or a trailing slash.
+ *
+ * The hostname alone is not a title when one site hosts several systems — every
+ * entry then reads "intranet.example.com" and the fill list shows identical
+ * rows. The address is what actually tells them apart; the scheme is dropped
+ * because it is the same for every entry and only eats title width.
+ */
+const entryTitleFromUrl = (url) => {
+  const raw = String(url == null ? '' : url).trim();
+  if (!raw) return '';
+  const path = raw.split(/[?#]/)[0].replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').replace(/\/+$/, '');
+  return path || raw;
+};
+
+export { parseUrl, urlencode, guid, isVisible, isFirefox, entryTitleFromUrl };
